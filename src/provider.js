@@ -2,14 +2,17 @@
 //
 // Replaces y-websocket's WebsocketProvider. The difference that matters: the old
 // relay held the authoritative Yjs document and answered sync requests itself.
-// This relay cannot — it only sees ciphertext — so peers sync *with each other*
-// and the relay is pure fan-out.
+// This relay cannot — it only sees ciphertext — so peers sync *with each other*,
+// and what the relay keeps for later is a log of sealed updates it cannot read.
 //
-// Consequence for startup: whether we are "synced" is no longer "the server
-// replied", it is either "the relay told us we are alone in the room" (so there
-// is nothing to sync and we seed from disk) or "a peer sent us its state".
-// reconcile() depends on this being correct — declaring sync too early would let
-// us seed a room whose shared copy we had not yet seen.
+// Consequence for startup: "synced" means we have replayed the relay's log, if it
+// keeps one, and then either the relay told us we are alone in the room or a peer
+// sent us its state. reconcile() depends on this being correct — declaring sync
+// too early would let us seed a room whose shared copy we had not yet seen.
+//
+// The log is only ever added to by clients that have it open, and after every
+// replay we send back whatever our document has that the log lacks. So an edit
+// made offline, or whose upload was cut off, is stored on the next connection.
 
 import * as Y from 'yjs';
 import * as syncProtocol from 'y-protocols/sync';
@@ -27,8 +30,11 @@ import {
   encodeControl,
   encodeFrame,
   encodeSealed,
+  encodeStoreAppend,
+  encodeStoreOpen,
+  encodeStoreSnapshot,
 } from './protocol.js';
-import { importRoomKey, open, seal } from './crypto.js';
+import { deriveStoreId, importRoomKey, open, seal } from './crypto.js';
 
 const SYNC_TIMEOUT_MS = 10_000;
 const PING_INTERVAL_MS = 20_000;
@@ -37,6 +43,10 @@ const RECONNECT_MAX_MS = 15_000;
 // How long a connection must survive before we consider it healthy enough to
 // reset the reconnect backoff.
 const CONNECTION_STABLE_MS = 5_000;
+// Retry interval while a session we were in does not exist on the relay.
+const ROOM_GONE_RETRY_MS = 30_000;
+// On rejoining, replace a log at least this long with one update.
+const COMPACT_ENTRIES = 100;
 
 export class EncryptedProvider extends EventEmitter {
   constructor({
@@ -79,7 +89,20 @@ export class EncryptedProvider extends EventEmitter {
     this.ws = null;
     this.synced = false;
     this.peers = new Set();
+    // Other connections in the room, or null if the relay does not say.
+    this.others = null;
     this.destroyed = false;
+    // Whether this client has ever been let into the session.
+    this.joined = false;
+
+    this.storeId = null;
+    this.storeOpen = false; // on the current connection
+    this._replay = [];
+    this._afterReplay = null;
+    // Decryption and sealing are async. Handling frames strictly in order means
+    // the end of a replay cannot overtake the updates it follows.
+    this._inbox = Promise.resolve();
+    this._outbox = Promise.resolve();
     this.reconnectDelay = RECONNECT_BASE_MS;
     this.pingTimer = null;
 
@@ -99,9 +122,12 @@ export class EncryptedProvider extends EventEmitter {
     this._onDocUpdate = (update, origin) => {
       if (origin === this) return; // came from a peer; don't echo it back
       if (this.readOnly) return; // a viewer observes; it never contributes edits
-      const enc = encoding.createEncoder();
-      syncProtocol.writeUpdate(enc, update);
-      this._sendSealed(FRAME.CONTENT, encoding.toUint8Array(enc));
+      if (this.others !== 0) {
+        const enc = encoding.createEncoder();
+        syncProtocol.writeUpdate(enc, update);
+        this._sendSealed(FRAME.CONTENT, encoding.toUint8Array(enc));
+      }
+      if (this.storeOpen) this._storeAppend(update);
     };
     this.doc.on('update', this._onDocUpdate);
 
@@ -120,6 +146,7 @@ export class EncryptedProvider extends EventEmitter {
 
   async connect() {
     this.key = await importRoomKey(this.rawKey);
+    this.storeId = await deriveStoreId(this.rawKey, this.owner, this.session);
     this._open();
     return this;
   }
@@ -163,7 +190,11 @@ export class EncryptedProvider extends EventEmitter {
     };
 
     const onMessage = (data) => {
-      this._onMessage(data).catch((err) => this.emit('error', err));
+      this._inbox = this._inbox
+        // Frames still queued from a dropped connection describe a room we are
+        // no longer in.
+        .then(() => (this.ws === ws ? this._onMessage(data) : undefined))
+        .catch((err) => this.emit('error', err));
     };
 
     const onClose = (code, reason) => this._afterClose(code, reason, openedAt);
@@ -186,7 +217,16 @@ export class EncryptedProvider extends EventEmitter {
 
   _afterClose(code, reason, openedAt) {
     clearInterval(this.pingTimer);
+    this.storeOpen = false;
     this.emit('status', { status: 'disconnected', code, reason });
+    // A session we were already in can be missing only because the relay forgot
+    // it. The owner will be back; stopping here would end the guest's sync over
+    // something that is not their mistake.
+    if (code === 4004 && this.joined && !this.destroyed) {
+      this.emit('room-gone');
+      setTimeout(() => this._open(), ROOM_GONE_RETRY_MS);
+      return;
+    }
     // 4001/4003/4004 are terminal: bad token, not allowed, no such room.
     // Retrying those just spins, so surface them and stop.
     if (code === 4001 || code === 4003 || code === 4004) {
@@ -223,6 +263,18 @@ export class EncryptedProvider extends EventEmitter {
 
     if (type === FRAME.CONTROL) {
       this._onControl(decodeControl(payload));
+      return;
+    }
+
+    if (type === FRAME.STORE) {
+      const { sender, sealed } = decodeSealed(payload);
+      try {
+        this._replay.push(await open(this.key, type, this.ctxFor(sender), sealed));
+      } catch {
+        // The log is addressed by our key, so an entry that key cannot open is
+        // damaged. The rest is still worth having.
+        this.emit('stored-entry-unreadable', sender);
+      }
       return;
     }
 
@@ -277,7 +329,11 @@ export class EncryptedProvider extends EventEmitter {
   }
 
   _onControl(msg) {
+    if (typeof msg.others === 'number') this.others = msg.others;
+
     if (msg.type === 'hello') {
+      this.joined = true;
+      if (typeof msg.others !== 'number') this.others = null;
       this.peers = new Set(msg.peers ?? []);
       // Peers already present when we arrive are the ones whose frames we must
       // be able to decrypt; a failure from them means our key is wrong.
@@ -287,19 +343,26 @@ export class EncryptedProvider extends EventEmitter {
       // invite key stays permanently ignored.
       this.badSenders.clear();
       this.emit('peers', [...this.peers]);
-      if (this.peers.size === 0) {
-        // We are first in. Nothing to receive; our disk state seeds the room.
-        this._markSynced();
-      } else {
-        this._sendSyncStep1();
-        this._sendLocalAwareness();
-        setTimeout(() => {
-          if (!this.synced) {
-            this.emit('sync-timeout');
-            this._markSynced();
-          }
-        }, SYNC_TIMEOUT_MS);
-      }
+      if (msg.storeRefused) this.emit('not-stored', msg.storeRefused);
+      if (msg.store) this._openStore(() => this._syncWithPeers());
+      else this._syncWithPeers();
+      return;
+    }
+
+    if (msg.type === 'stored') {
+      this._onReplayed(msg);
+      return;
+    }
+
+    if (msg.type === 'compact') {
+      // Compacting what we currently hold could drop an entry still on its way to
+      // us. Reading the log back first guarantees we have everything we replace.
+      this._openStore(null, { compact: true });
+      return;
+    }
+
+    if (msg.type === 'not-stored') {
+      this.emit('not-stored', msg.reason);
       return;
     }
 
@@ -327,6 +390,75 @@ export class EncryptedProvider extends EventEmitter {
     }
   }
 
+  _syncWithPeers() {
+    if (this.peers.size === 0) {
+      // Nobody else to ask, so what we have now is the shared state.
+      this._markSynced();
+      return;
+    }
+    this._sendSyncStep1();
+    this._sendLocalAwareness();
+    setTimeout(() => {
+      if (!this.synced) {
+        this.emit('sync-timeout');
+        this._markSynced();
+      }
+    }, SYNC_TIMEOUT_MS);
+  }
+
+  _openStore(afterReplay, { compact = false } = {}) {
+    if (this.ws?.readyState !== 1) return;
+    this._replay = [];
+    // A compaction request must not displace the step that finishes joining.
+    if (afterReplay) this._afterReplay = afterReplay;
+    this._compactNext = compact;
+    this.storeOpen = true;
+    this._send(() => encodeStoreOpen(this.storeId));
+  }
+
+  _onReplayed({ entries, seq, writable, wrongKey }) {
+    if (wrongKey) {
+      this.emit('fatal', {
+        code: 'BAD_KEY',
+        reason: 'invite key does not match this session (it may have been replaced — ask for a new invite)',
+      });
+      return;
+    }
+
+    const stored = new Y.Doc();
+    if (this._replay.length) {
+      const update = Y.mergeUpdates(this._replay);
+      this._replay = [];
+      Y.applyUpdate(stored, update);
+      Y.applyUpdate(this.doc, update, this);
+    }
+
+    if (!writable) this.storeOpen = false;
+    else if (!this.readOnly) {
+      if (entries > 1 && (this._compactNext || entries >= COMPACT_ENTRIES)) {
+        this._storeSnapshot(seq);
+      } else if (!Y.equalSnapshots(Y.snapshot(stored), Y.snapshot(this.doc))) {
+        this._storeAppend(Y.encodeStateAsUpdate(this.doc, Y.encodeStateVector(stored)));
+      }
+    }
+    stored.destroy();
+
+    const next = this._afterReplay;
+    this._afterReplay = null;
+    next?.();
+  }
+
+  _storeAppend(update) {
+    this._sealAndSend(FRAME.STORE, update, (sealed) => encodeStoreAppend(this.username, sealed));
+  }
+
+  // The whole document, not just the maps this version knows about.
+  _storeSnapshot(covered) {
+    this._sealAndSend(FRAME.STORE, Y.encodeStateAsUpdate(this.doc), (sealed) =>
+      encodeStoreSnapshot(covered, this.username, sealed),
+    );
+  }
+
   _markSynced() {
     if (this.synced) return;
     this.synced = true;
@@ -348,14 +480,42 @@ export class EncryptedProvider extends EventEmitter {
   }
 
   _sendSealed(type, plaintext) {
-    if (!this.key || this.ws?.readyState !== 1) return;
-    seal(this.key, type, this.ctxFor(this.username), plaintext)
-      .then((sealed) => {
-        if (this.ws?.readyState === 1) {
-          this.ws.send(encodeSealed(type, this.username, sealed));
-        }
+    this._sealAndSend(type, plaintext, (sealed) => encodeSealed(type, this.username, sealed));
+  }
+
+  _sealAndSend(type, plaintext, encode) {
+    if (!this.key) return;
+    this._send(async () =>
+      encode(await seal(this.key, type, this.ctxFor(this.username), plaintext)),
+    );
+  }
+
+  // Frames leave in the order they were asked for, and only on the connection
+  // they were meant for: a new connection resynchronises from scratch.
+  _send(makeFrame) {
+    const ws = this.ws;
+    if (ws?.readyState !== 1) return;
+    this._outbox = this._outbox
+      .then(async () => {
+        const frame = await makeFrame();
+        if (ws.readyState === 1) ws.send(frame);
       })
       .catch((err) => this.emit('error', err));
+  }
+
+  // Leave without dropping edits that are still being sealed or sent.
+  async close({ timeoutMs = 2000 } = {}) {
+    const ws = this.ws;
+    this.destroyed = true;
+    await this._outbox;
+    if (ws?.readyState === 1) {
+      await new Promise((resolve) => {
+        setTimeout(resolve, timeoutMs).unref?.();
+        ws.addEventListener('close', resolve);
+        ws.close();
+      });
+    }
+    this.destroy();
   }
 
   destroy() {

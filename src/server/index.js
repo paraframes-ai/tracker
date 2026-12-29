@@ -3,7 +3,7 @@
 // This replaces the y-websocket-based relay. It is strictly simpler: it holds no
 // Yjs document, runs no CRDT logic, and cannot — every content frame is
 // ciphertext. Its whole job is to authenticate a connection, route by room id,
-// enforce quotas, and fan out bytes.
+// enforce quotas, fan out bytes, and keep the sealed updates it is asked to keep.
 //
 // Endpoints:
 //   GET  /                       health text
@@ -16,6 +16,10 @@
 //   TRACKER_JWT_PRIVATE_KEY   Ed25519 private key PEM (ephemeral if unset)
 //   TRACKER_DEV_AUTH=1        enable /v1/auth/dev — never set in production
 //   TRACKER_TOKEN_TTL_DAYS    default 30
+//   TRACKER_DATA_DIR          where sessions are kept, still encrypted. Falls back
+//                             to systemd's STATE_DIRECTORY; with neither, sessions
+//                             end when everyone leaves or the relay restarts
+//   TRACKER_ROOM_RETENTION_DAYS  forget a session unused this long, default 30
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -26,12 +30,16 @@ import { WebSocketServer } from 'ws';
 import {
   CLOSE,
   FRAME,
+  STORE_OP,
   decodeFrame,
   decodeSealed,
+  decodeStore,
   encodeControl,
+  encodeFrame,
   isEncrypted,
 } from '../protocol.js';
 import { LIMITS, RateLimiter, Rooms } from './rooms.js';
+import { STORE_LIMITS, SessionStore } from './store.js';
 import { loadOrCreateKeyPair, sign, verify } from './jwt.js';
 
 const PORT = Number(process.env.PORT || 8787);
@@ -180,9 +188,30 @@ const refusals = [];
 
 const keys = loadOrCreateKeyPair(signingKeyPem());
 const ephemeralKey = !process.env.TRACKER_JWT_PRIVATE_KEY_FILE && !process.env.TRACKER_JWT_PRIVATE_KEY;
-const rooms = new Rooms();
 
 const log = (msg) => console.log(`[relay] ${msg}`);
+
+// systemd may list several state directories, separated by colons.
+const DATA_DIR = process.env.TRACKER_DATA_DIR || process.env.STATE_DIRECTORY?.split(':')[0] || null;
+const RETENTION_DAYS = Number(process.env.TRACKER_ROOM_RETENTION_DAYS || 30);
+// Asked to keep sessions and unable to: fail at startup, not by losing work later.
+const store = DATA_DIR
+  ? new SessionStore(DATA_DIR, { ...STORE_LIMITS, retentionMs: RETENTION_DAYS * 86_400_000 })
+  : null;
+const rooms = new Rooms(LIMITS, store);
+
+function sweepStore() {
+  try {
+    const live = (owner, session) => rooms.rooms.has(Rooms.id(owner, session));
+    for (const id of store.sweep(live)) log(`forgot ${id}, unused for ${RETENTION_DAYS} days`);
+  } catch (err) {
+    log(`could not clean up stored sessions: ${err.message}`);
+  }
+}
+if (store) {
+  sweepStore();
+  setInterval(sweepStore, 60 * 60 * 1000).unref();
+}
 
 const readJson = (req) =>
   new Promise((resolve, reject) => {
@@ -595,11 +624,11 @@ server.on('upgrade', (req, socket, head) => {
   }
 
   wss.handleUpgrade(req, socket, head, (ws) => {
-    onConnection(ws, claims, target, req);
+    onConnection(ws, claims, target, req, clientVersion);
   });
 });
 
-function onConnection(ws, claims, { owner, session }, req) {
+function onConnection(ws, claims, { owner, session }, req, clientVersion) {
   const username = String(claims.username).toLowerCase();
   const now = Date.now();
   const conn = {
@@ -634,7 +663,19 @@ function onConnection(ws, claims, { owner, session }, req) {
   }
 
   const isOwner = username === owner;
-  let room = rooms.get(owner, session);
+  // Absent leaves an existing allowlist alone, because the owner's browser viewer
+  // connects without one. `*` lifts it.
+  const allowParam = new URL(req.url, 'http://localhost').searchParams.get('allow');
+  const allow =
+    allowParam && allowParam !== '*' ? allowParam.toLowerCase().split(',').filter(Boolean) : null;
+  let room;
+  try {
+    room = rooms.get(owner, session);
+    if (room && isOwner && allowParam) rooms.setAllow(room, allow);
+  } catch (err) {
+    log(`cannot load ${owner}/${session}: ${err.message}`);
+    return fail(CLOSE.STORAGE, 'session storage unavailable');
+  }
 
   if (!room) {
     // Creating a room under a namespace requires being that namespace's owner.
@@ -642,13 +683,14 @@ function onConnection(ws, claims, { owner, session }, req) {
     if (rooms.countRoomsOwnedBy(username) >= LIMITS.roomsPerUser) {
       return fail(CLOSE.QUOTA, 'roomsPerUser');
     }
-    const allowParam = new URL(req.url, 'http://localhost').searchParams.get('allow');
-    room = rooms.create({
-      owner,
-      session,
-      allow: allowParam ? allowParam.split(',').filter(Boolean) : null,
-    });
+    try {
+      room = rooms.create({ owner, session, allow });
+    } catch (err) {
+      log(`cannot store ${owner}/${session}: ${err.message}`);
+      return fail(CLOSE.STORAGE, 'session storage unavailable');
+    }
     log(`room created ${owner}/${session}`);
+    if (store && !room.stored) log(`not storing ${owner}/${session}: storedRoomsPerUser`);
   }
 
   // Usernames are authenticated, so an allowlist is enforceable here. Key
@@ -663,9 +705,77 @@ function onConnection(ws, claims, { owner, session }, req) {
   const peers = rooms.peerNames(room, conn);
   rooms.attach(room, conn);
 
-  ws.send(encodeControl({ type: 'hello', you: username, peers, room: `${owner}/${session}` }));
+  ws.send(
+    encodeControl({
+      type: 'hello',
+      you: username,
+      peers,
+      others: room.conns.size - 1,
+      room: `${owner}/${session}`,
+      store: room.stored,
+      // Why this session will not outlive its peers, when the relay normally
+      // would keep it.
+      storeRefused: store && !room.stored ? 'storedRoomsPerUser' : undefined,
+    }),
+  );
   broadcastControl(room, conn, { type: 'peer-joined', peer: username });
   log(`${username} joined ${owner}/${session} (${room.conns.size} peer(s))`);
+
+  // The log this connection opened; null until then, or if it may not use one.
+  let sealedLog = null;
+
+  const onStoreFrame = (payload) => {
+    let frame;
+    try {
+      frame = decodeStore(payload);
+      if (frame.op !== STORE_OP.OPEN && decodeSealed(frame.body).sender !== username) {
+        return fail(CLOSE.BAD_FRAME, 'sender does not match token');
+      }
+    } catch {
+      return fail(CLOSE.BAD_FRAME, 'malformed store frame');
+    }
+
+    try {
+      if (frame.op === STORE_OP.OPEN) {
+        // Browsers only watch. One opened with a mistyped key must not start a log.
+        sealedLog = rooms.openLog(room, frame.body, { create: isOwner && Boolean(clientVersion) });
+        const entries = sealedLog?.read() ?? [];
+        for (const entry of entries) {
+          ws.send(encodeFrame(FRAME.STORE, entry), { binary: true });
+          conn.bytesOut += entry.length;
+        }
+        ws.send(
+          encodeControl({
+            type: 'stored',
+            entries: entries.length,
+            seq: sealedLog?.lastSeq ?? 0,
+            writable: Boolean(sealedLog),
+            // The session has history, but not under this client's key.
+            wrongKey: !sealedLog && room.stored && store.hasLogs(owner, session),
+          }),
+        );
+        return;
+      }
+
+      if (!sealedLog) return;
+      let refused = null;
+      if (frame.op === STORE_OP.APPEND) refused = rooms.appendTo(room, sealedLog, frame.body);
+      else if (frame.op === STORE_OP.SNAPSHOT) {
+        refused = rooms.compactLog(room, sealedLog, frame.covered, frame.body);
+      } else return fail(CLOSE.BAD_FRAME, 'unknown store operation');
+      if (refused) return notStored(refused);
+      if (sealedLog.wantsCompaction()) ws.send(encodeControl({ type: 'compact' }));
+    } catch (err) {
+      log(`storage error on ${owner}/${session}: ${err.message}`);
+      notStored('storage unavailable');
+    }
+  };
+
+  // Live sync does not depend on storage, so this is reported and not fatal.
+  const notStored = (reason) => {
+    log(`not stored for ${username} on ${owner}/${session}: ${reason}`);
+    ws.send(encodeControl({ type: 'not-stored', reason }));
+  };
 
   ws.on('message', (data, isBinary) => {
     if (!isBinary) return fail(CLOSE.BAD_FRAME, 'binary frames only');
@@ -681,6 +791,12 @@ function onConnection(ws, claims, { owner, session }, req) {
     }
 
     if (frame.type === FRAME.PING) return;
+
+    if (frame.type === FRAME.STORE) {
+      conn.bytesIn += data.length;
+      conn.lastActiveAt = Date.now();
+      return onStoreFrame(frame.payload);
+    }
 
     if (!isEncrypted(frame.type)) {
       // Peers do not send control frames; only the relay does.
@@ -710,7 +826,10 @@ function onConnection(ws, claims, { owner, session }, req) {
     }
   });
 
+  let left = false;
   const cleanup = () => {
+    if (left) return; // 'error' is followed by 'close'
+    left = true;
     rooms.detach(room, conn);
     broadcastControl(room, conn, { type: 'peer-left', peer: username });
     log(`${username} left ${owner}/${session} (${room.conns.size} peer(s))`);
@@ -720,7 +839,9 @@ function onConnection(ws, claims, { owner, session }, req) {
 }
 
 function broadcastControl(room, except, msg) {
-  const frame = encodeControl(msg);
+  // `others` counts connections. Names cannot: one account on two machines is one
+  // name, which disappears when either of them leaves.
+  const frame = encodeControl({ ...msg, others: room.conns.size - 1 });
   for (const peer of room.conns) {
     if (peer === except) continue;
     if (peer.ws.readyState === peer.ws.OPEN) peer.ws.send(frame, { binary: true });
@@ -731,6 +852,11 @@ server.listen(PORT, HOST, () => {
   log(`listening on http://${HOST}:${PORT}`);
   if (DIST_DIR) log(`serving downloads from ${DIST_DIR} at /dl/`);
   log(`minimum client: ${MIN_CLIENT}`);
+  log(
+    DATA_DIR
+      ? `keeping encrypted sessions in ${DATA_DIR} for ${RETENTION_DAYS} days after last use`
+      : 'SESSIONS ARE NOT KEPT — set TRACKER_DATA_DIR so they survive everyone leaving and restarts',
+  );
   log(`identity providers: ${AUTH}${forgejoAuthEnabled ? ` (forgejo api ${FORGEJO_API})` : ''}`);
   log(`token auth: Ed25519 JWT${ephemeralKey ? ' (ephemeral key — tokens die with this process)' : ''}`);
   if (DEV_AUTH) log('DEV AUTH ENABLED — /v1/auth/dev mints tokens for any username');

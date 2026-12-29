@@ -109,6 +109,7 @@ class Person {
   launch(overrides = {}) {
     this.proc = start(this.t, ['--input-type=module', '-e', DAEMON], {
       TEST_CONFIG: JSON.stringify({ ...this.config, ...overrides }),
+      XDG_STATE_HOME: path.join(path.dirname(this.root), 'state'),
     });
   }
 

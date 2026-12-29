@@ -157,6 +157,8 @@ PORT=8787 TRACKER_JWT_PRIVATE_KEY="$(cat jwt.pem)" npm run server
 | `TRACKER_JWT_PRIVATE_KEY_FILE` | Path to an Ed25519 private key PEM (preferred) |
 | `TRACKER_JWT_PRIVATE_KEY` | The PEM itself, if you would rather not use a file |
 | `TRACKER_TOKEN_TTL_DAYS` | Token lifetime, default 30 |
+| `TRACKER_DATA_DIR` | Where sessions are kept, still encrypted. Defaults to systemd's `STATE_DIRECTORY`; with neither, a session ends when everyone leaves or the relay restarts |
+| `TRACKER_ROOM_RETENTION_DAYS` | Forget a session unused this long, default 30 |
 | `TRACKER_DEV_AUTH=1` | Enables `/v1/auth/dev`. **Never set in production** |
 
 Generate a signing key:
@@ -171,7 +173,12 @@ testing and wrong for anything else.
 
 For a systemd deployment, use `deploy/pf-auth-relay.service` — it runs alongside
 the legacy `pf-relay.service` so shared-secret sessions keep working while
-clients migrate.
+clients migrate. If you installed that unit before it had a `StateDirectory=` line,
+copy it again: without it, sessions are not kept. The startup log says which.
+
+Kept sessions take up to 128 MiB each and 20 per user. Clients older than the
+relay still work, but their edits are kept only once an up-to-date client in the
+same session reconnects.
 
 Put it behind a TLS terminator (Caddy, nginx, a cloud load balancer) so clients
 can use `wss://`. Content is already end-to-end encrypted, but TLS still protects

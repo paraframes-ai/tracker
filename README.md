@@ -38,9 +38,9 @@ the "we're both in the file at the same time" moment in between commits.
 Each side runs a **daemon** that watches the project folder, mirrors file
 changes into a shared CRDT document, and writes merged changes from the other
 side back to disk. A **relay** in the middle forwards CRDT updates between
-peers. It stores nothing, and with the default transport it cannot read what it
-forwards — updates are encrypted end-to-end with a key that only the
-participants hold.
+peers and keeps them, so a session is still there after everyone has left. With
+the default transport it cannot read what it forwards or keeps — updates are
+encrypted end-to-end with a key that only the participants hold.
 
 ## What syncs (and what doesn't)
 
@@ -151,25 +151,29 @@ format, threat model, and quotas.
 
 ## Safety notes / current limitations
 
-- **Baseline rule:** start from the same clean git commit. If your local copy of
-  a file differs from the shared copy when you connect, the shared copy wins and
-  your local version is saved to `.pf-sync-trash/` (nothing is silently lost).
+- **Baseline rule:** join a session for the first time from the same clean git
+  commit. If your local copy of a file differs from the shared copy then, the
+  shared copy wins and your local version is saved to `.pf-sync-trash/` (nothing
+  is silently lost).
+- **Coming back** to a session merges what you changed while away with what others
+  changed. That includes anything git did to your files, such as switching
+  branches, so return on the branch the session is about. To make this possible,
+  each machine keeps a copy of the session's text in `~/.local/state/tracker/`,
+  readable only by you.
 - **Deletes** from your coworker move your local file to `.pf-sync-trash/` rather
   than hard-deleting.
-- The relay keeps the session in memory only. If **all** daemons disconnect, the
-  shared doc is gone and the next one to connect re-seeds it from its disk —
-  which is why git remains your durable source of truth. (Persistent rooms are on
-  the roadmap, and remain compatible with end-to-end encryption: the relay would
-  retain ciphertext it still cannot read.)
+- The relay keeps a session, encrypted, for 30 days after it was last used. A
+  self-hosted relay does so only if it is given somewhere to keep it (see
+  [docs/self-hosting.md](docs/self-hosting.md)). Git remains your durable source
+  of truth.
 - **Metadata is not encrypted.** The relay operator can see usernames, session
   names, peer counts, message sizes, and timing — just not file contents or
   names.
 - **No forward secrecy** yet: whoever holds a room key can read that session's
-  traffic. Rotating means issuing a new invite.
+  traffic, including what the relay has kept. Rotating means issuing a new invite.
 
 ## Roadmap
 
 - Presence in Xcode (collaborator cursors) via a Source Editor extension.
-- Persistent relay rooms so sessions survive full disconnects.
 - Forward secrecy via per-session key agreement between peers.
 - A menu-bar app wrapper so non-terminal users can start/stop a session.
