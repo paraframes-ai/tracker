@@ -81,6 +81,9 @@ protocol server-side — incompatible with ciphertext. Removing it also drops th
 
 ## 5. Identity and authentication
 
+> **Changed since this was written:** the CLI now signs in through a Forgejo
+> server (browser sign-in or an access token), not GitHub. See the README.
+
 ### 5.1 Why GitHub device flow
 
 The client is a CLI with no browser callback and no safe place for a client
