@@ -55,6 +55,8 @@ const SAVE_DOC_DELAY_MS = 500;
 
 const MAX_TEXT_BYTES = 2 * 1024 * 1024; // skip anything larger; not a source file
 const DISK_WRITE_DELAY_MS = 50;
+const SETTLE_MS = 30; // a file modified more recently than this may be mid-save
+const MAX_SETTLE_READS = 20;
 const MAX_WRITE_DEFERRALS = 60; // about 3s, far longer than the watcher needs
 
 const execFileP = promisify(execFile);
@@ -163,6 +165,7 @@ export async function runSync(config) {
 
   const observed = new Map(); // rel -> { ytext, obs } (so we don't double-attach)
   const writeTimers = new Map();
+  const writing = new Set(); // files with a scheduled write in progress
   // Each file keeps whatever line ending it already had on *this* machine. The
   // CRDT holds LF only; see src/eol.js for why.
   const eolByFile = new Map();
@@ -266,6 +269,22 @@ export async function runSync(config) {
     return { text: toLf(raw), eol: detectEol(raw) };
   }
 
+  // Editors commonly save by emptying the file and then writing it. Reading in
+  // between yields an empty or partial file, which would be published as though
+  // the user had deleted the text. So only accept a read once the file has been
+  // left alone for a moment. Bounded, in case the clock and mtime disagree.
+  // The same goes for our own writes, which can be slow on a busy disk.
+  async function readSettledText(rel, abs) {
+    for (let i = 0; ; i++) {
+      while (writing.has(rel)) await new Promise((r) => setTimeout(r, SETTLE_MS));
+      const read = await readText(abs);
+      const stat = await fsp.stat(abs).catch(() => null);
+      if (writing.has(rel)) continue;
+      if (!stat || Date.now() - stat.mtimeMs >= SETTLE_MS || i >= MAX_SETTLE_READS) return read;
+      await new Promise((r) => setTimeout(r, SETTLE_MS));
+    }
+  }
+
   async function scanDisk() {
     const acc = new Map();
     // In a git repo, git decides what counts as a project file — that is how
@@ -274,7 +293,7 @@ export async function runSync(config) {
     if (gitSet) {
       for (const rel of gitSet) {
         if (!shouldSync(rel)) continue;
-        const read = await readText(toAbs(rel));
+        const read = await readSettledText(rel, toAbs(rel));
         if (read !== null) {
           acc.set(rel, read.text);
           if (read.eol) eolByFile.set(rel, read.eol);
@@ -294,7 +313,7 @@ export async function runSync(config) {
       if (entry.isDirectory()) {
         await walkDisk(abs, acc);
       } else if (entry.isFile() && shouldSync(rel)) {
-        const read = await readText(abs);
+        const read = await readSettledText(rel, abs);
         if (read !== null) {
           acc.set(rel, read.text);
           if (read.eol) eolByFile.set(rel, read.eol);
@@ -356,7 +375,13 @@ export async function runSync(config) {
       rel,
       setTimeout(() => {
         writeTimers.delete(rel);
-        writeToDisk(rel).catch((err) => warn(`write ${rel}: ${err.message}`));
+        // One write per file at a time: two overlapping ones interleave on disk,
+        // leaving text that neither person wrote.
+        if (writing.has(rel)) return scheduleDiskWrite(rel);
+        writing.add(rel);
+        writeToDisk(rel)
+          .catch((err) => warn(`write ${rel}: ${err.message}`))
+          .finally(() => writing.delete(rel));
       }, DISK_WRITE_DELAY_MS),
     );
   }
@@ -485,7 +510,7 @@ export async function runSync(config) {
       if (!ignoreCache.has(rel)) ignoreCache.set(rel, await gitIgnores(config.root, rel));
       if (ignoreCache.get(rel)) return;
     }
-    const read = await readText(abs);
+    const read = await readSettledText(rel, abs);
     if (read === null) return;
     if (read.eol) eolByFile.set(rel, read.eol);
     seenOnDisk.set(rel, read.text);

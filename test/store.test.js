@@ -10,7 +10,7 @@ import { deriveStoreId, fromBase64Url } from '../src/crypto.js';
 import { EncryptedProvider } from '../src/provider.js';
 import { LIMITS, Rooms } from '../src/server/rooms.js';
 import { STORE_LIMITS, SessionStore } from '../src/server/store.js';
-import { waitFor, world } from './helpers.js';
+import { waitFor, world } from '../test-support/helpers.js';
 
 const id = (n) => new Uint8Array(32).fill(n);
 const frame = (s) => Buffer.from(s);
