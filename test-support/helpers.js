@@ -37,8 +37,8 @@ const freePort = () =>
     });
   });
 
-function run(args, env) {
-  const child = spawn(process.execPath, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+function run(args, env, cwd) {
+  const child = spawn(process.execPath, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
   const proc = { child, out: '', code: undefined };
   child.stdout.on('data', (d) => (proc.out += d));
   child.stderr.on('data', (d) => (proc.out += d));
@@ -150,6 +150,12 @@ export async function world(t) {
           user.start(['share', root, '--session=demo', ...extra], { TRACKER_ROOM_KEY: w.roomKey }),
         join: (owner) => user.start(['join', `${owner}/demo#${w.roomKey}`, `--root=${root}`]),
         leave: () => user.proc.stop(),
+        // A one-off command, run in the project folder unless told otherwise.
+        async tracker(args, { cwd = root } = {}) {
+          const proc = run([cli, ...args], env, cwd);
+          await proc.exited;
+          return proc;
+        },
         sees: (rel, text) =>
           waitFor(
             () =>

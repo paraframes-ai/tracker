@@ -40,12 +40,17 @@ import { notify } from './notify.js';
 import { startAutosave } from './autosave.js';
 import { loadSavedDoc, writeSavedDoc } from './saved-doc.js';
 import { docFile } from './session-state.js';
+import { History } from './history.js';
+import { unifiedDiff } from './line-diff.js';
+import { serveControl } from './control.js';
 
 // Transactions we originate from local disk carry this origin, so the CRDT
 // observer can tell "the other dev edited this" from "I just mirrored my own
 // disk change into the CRDT" and avoid writing our own edits back to disk.
 const LOCAL = 'local-disk';
 const RESTORED = 'restored';
+// Putting back an earlier version. Not LOCAL: this disk needs the result too.
+const RESTORE_VERSION = 'restore-version';
 const SAVE_DOC_DELAY_MS = 500;
 
 const MAX_TEXT_BYTES = 2 * 1024 * 1024; // skip anything larger; not a source file
@@ -185,6 +190,10 @@ export async function runSync(config) {
   // this, not the file on disk, is the base its next save should be judged
   // against.
   const preRemoteByFile = new Map();
+  // Files about to be rewritten because a stale save put back removed text. The
+  // rewrite must not count as another remote change, or someone who really does
+  // want that text back could never save it.
+  const correcting = new Set();
   // The disk content we have already dealt with: published, or written ourselves.
   // Anything else on disk is a save the watcher has not reported yet, which must
   // not be overwritten. Also saved between runs, as what we last had in common
@@ -224,18 +233,28 @@ export async function runSync(config) {
     saveTimer ??= setTimeout(saveDocNow, SAVE_DOC_DELAY_MS);
   }
 
-  // Did a remote write introduce text that this saved buffer clearly never saw?
-  // If so the editor is stale and its save must be merged, not trusted. If the
-  // text *is* present the editor reloaded, and the ordinary path is correct —
+  // Was this saved from an editor still showing the text from before the most
+  // recent remote write? If so the save must be merged, not trusted. If the remote
+  // text *is* all there, the editor reloaded and the ordinary path is correct;
   // getting this wrong the other way would duplicate the remote insertion.
-  function editorLooksStale(local, pre, agreed) {
-    if (pre === undefined || pre === agreed) return false;
-    const introduced = diff(pre, agreed)
-      .filter(([op]) => op === diff.INSERT)
-      .map(([, text]) => text)
-      .filter((text) => text.trim().length > 2);
-    if (!introduced.length) return false;
-    return !introduced.every((text) => local.includes(text));
+  //
+  // Otherwise go by the lines the remote write touched: does the save match them
+  // as they were, or as they became? When that does not settle it, assume stale if
+  // remote text is missing, since the alternative is to erase it.
+  function staleSave(local, pre, agreed) {
+    if (pre === undefined || pre === agreed) return null;
+    const changes = diff(pre, agreed).filter(([, text]) => text.trim().length > 2);
+    const introduced = changes.filter(([op]) => op === diff.INSERT).map(([, text]) => text);
+    if (introduced.length && introduced.every((text) => local.includes(text))) return null;
+    if (!introduced.length && !changes.some(([op]) => op === diff.DELETE)) return null;
+
+    const lines = (text) => new Set(text.split('\n').filter((line) => line.trim()));
+    const [was, now, saved] = [lines(pre), lines(agreed), lines(local)];
+    let evidence = 0; // above zero: stale
+    for (const line of was) if (!now.has(line)) evidence += saved.has(line) ? 1 : -1;
+    for (const line of now) if (!was.has(line)) evidence += saved.has(line) ? -1 : 1;
+    if (introduced.length) return evidence >= 0 ? 'missing-text' : null;
+    return evidence > 0 ? 'removed-text' : null;
   }
 
   // -------------------------------------------------------------------------
@@ -329,7 +348,7 @@ export async function runSync(config) {
 
   // Apply a full string to a Y.Text as a minimal set of insert/delete ops, so we
   // preserve concurrent edits from the other side instead of clobbering them.
-  function setYText(ytext, next) {
+  function setYText(ytext, next, origin = LOCAL) {
     const cur = ytext.toString();
     if (cur === next) return;
     doc.transact(() => {
@@ -343,7 +362,7 @@ export async function runSync(config) {
           ytext.delete(i, text.length);
         }
       }
-    }, LOCAL);
+    }, origin);
   }
 
   function scheduleDiskWrite(rel) {
@@ -402,7 +421,7 @@ export async function runSync(config) {
     deferredWrites.delete(rel);
     // Remember what an unreloaded editor would still be holding, before we
     // replace it on disk.
-    if (cur !== null) preRemoteByFile.set(rel, toLf(cur));
+    if (cur !== null && !correcting.delete(rel)) preRemoteByFile.set(rel, toLf(cur));
     // Compare in the CRDT's space, not the disk's, or a CRLF file would look
     // different on every single check and rewrite forever.
     if (cur !== null && toLf(cur) === content) {
@@ -518,8 +537,9 @@ export async function runSync(config) {
     const agreed = baseByFile.has(rel) ? baseByFile.get(rel) : remote;
     const pre = preRemoteByFile.get(rel);
     // A stale editor's save looks, on disk, exactly like a deliberate revert.
-    // Distinguishing them is the whole difficulty; see editorLooksStale.
-    const base = editorLooksStale(local, pre, agreed) ? pre : agreed;
+    // Distinguishing them is the whole difficulty; see staleSave.
+    const stale = staleSave(local, pre, agreed);
+    const base = stale ? pre : agreed;
 
     const { merged, clean } = mergeLocal(base, local, remote);
     if (!clean) {
@@ -536,7 +556,19 @@ export async function runSync(config) {
     baseByFile.set(rel, merged);
     // Put the merged result on disk too, or the editor keeps a buffer that
     // disagrees with the shared state and re-fights on every save.
-    if (merged !== local) scheduleDiskWrite(rel);
+    if (merged !== local) {
+      if (stale === 'removed-text') {
+        // This may also be someone deliberately putting the text back, which looks
+        // identical. Keep their copy, and take the next save at its word.
+        preRemoteByFile.delete(rel);
+        correcting.add(rel);
+        if (clean) await backupToTrash(rel).catch(() => {});
+        const msg = `${rel}: your save put back text a collaborator had removed, so it was left out`;
+        warn(`${msg}. Your version is in .pf-sync-trash/; to keep the text, add it and save again`);
+        notify('ParaFrames Live', msg);
+      }
+      scheduleDiskWrite(rel);
+    }
   }
 
   // The shared text with this machine's edits (base -> local) applied to it.
@@ -683,6 +715,147 @@ export async function runSync(config) {
       .on('ready', () => log(`watching ${config.root}`));
   }
 
+  // -------------------------------------------------------------------------
+  // version history, on request from another `tracker` command (see control.js)
+  // -------------------------------------------------------------------------
+  const history = savedDocFile ? new History(doc) : null;
+
+  // A command often follows straight after a save the watcher has not reported
+  // yet. Wait until what is on disk has been picked up.
+  async function settleDisk() {
+    const deadline = Date.now() + 3000;
+    do {
+      await new Promise((r) => setTimeout(r, 200));
+      const disk = await scanDisk();
+      const pending = [...disk].some(([rel, text]) => seenOnDisk.get(rel) !== text);
+      if (!pending && !writeTimers.size && !writing.size) return;
+    } while (Date.now() < deadline);
+  }
+
+  const describe = ({ files: saved, ...cp }) => ({ ...cp, fileCount: Object.keys(saved).length });
+  const under = (rel, wanted) => wanted === null || rel === wanted || rel.startsWith(`${wanted}/`);
+
+  function compareFiles(rels, before, after, labels) {
+    const changed = [];
+    for (const rel of rels) {
+      const [a, b] = [before(rel), after(rel)];
+      if (a === b) continue;
+      const status = a === null ? 'added' : b === null ? 'deleted' : 'changed';
+      const named = { from: `${rel} (${labels[0]})`, to: `${rel} (${labels[1]})` };
+      changed.push({ path: rel, status, diff: unifiedDiff(a, b, named) });
+    }
+    return changed;
+  }
+
+  function checkRestorable(cp, paths) {
+    if (!paths?.length) throw new Error('name the files to restore');
+    for (const rel of paths) {
+      if (!Object.hasOwn(cp.files, rel)) throw new Error(`${rel} is not in checkpoint ${cp.id}`);
+      if (!shouldSync(rel)) throw new Error(`${rel} is excluded from syncing on this machine`);
+    }
+  }
+
+  const historyCommands = {
+    async checkpoint({ name }) {
+      await settleDisk();
+      return describe(history.create({ name, author: config.username }));
+    },
+
+    history({ path: wanted = null }) {
+      return history
+        .list()
+        .filter((cp) => Object.keys(cp.files).some((rel) => under(rel, wanted)))
+        .map(describe);
+    },
+
+    // `refs` holds one or two checkpoints, optionally followed by a path.
+    async compare({ refs, path: wanted = null }) {
+      const old = history.get(refs[0]);
+      const other = refs[1] ? history.get(refs[1]) : null;
+      if (!other) await settleDisk();
+      // An automatic checkpoint only covers the files that were being restored, so
+      // files it lacks say nothing about whether they existed.
+      const covers = (cp, rel) => !cp?.auto || Object.hasOwn(cp.files, rel);
+      const all = new Set([...Object.keys(old.files), ...(other ? Object.keys(other.files) : files.keys())]);
+      const after = other ? (rel) => history.textAt(other, rel) : (rel) => history.textNow(rel);
+      return compareFiles(
+        [...all].filter((rel) => under(rel, wanted) && covers(old, rel) && covers(other, rel)).sort(),
+        (rel) => history.textAt(old, rel),
+        after,
+        [old.id, other?.id ?? 'now'],
+      );
+    },
+
+    async previewRestore({ ref, paths }) {
+      const cp = history.get(ref);
+      checkRestorable(cp, paths);
+      await settleDisk();
+      return {
+        checkpoint: describe(cp),
+        changes: compareFiles(
+          paths,
+          (rel) => history.textNow(rel),
+          (rel) => history.textAt(cp, rel),
+          ['now', cp.id],
+        ),
+      };
+    },
+
+    async restore({ ref, paths }) {
+      const cp = history.get(ref);
+      checkRestorable(cp, paths);
+      await settleDisk();
+      // Read everything first, so a damaged copy stops the restore before any
+      // file has changed.
+      const texts = new Map(paths.map((rel) => [rel, history.textAt(cp, rel)]));
+      const changed = [...texts].filter(([rel, text]) => history.textNow(rel) !== text);
+      let undo = null;
+      if (changed.some(([rel]) => files.has(rel))) {
+        const label = `before restoring ${changed.map(([rel]) => rel).join(', ')}`;
+        const limit = history.limits.nameLength;
+        undo = history.create({
+          name: label.length > limit ? `before restoring ${changed.length} files` : label,
+          author: config.username,
+          auto: true,
+          paths: changed.map(([rel]) => rel),
+        });
+      }
+      doc.transact(() => {
+        for (const [rel, text] of changed) {
+          if (!files.has(rel)) files.set(rel, new Y.Text());
+          setYText(files.get(rel), text, RESTORE_VERSION);
+        }
+      }, RESTORE_VERSION);
+      for (const [rel] of changed) log(`↶ ${rel} (restored from ${cp.id})`);
+      return {
+        restored: changed.map(([rel]) => rel),
+        undo: undo && describe(undo),
+        online: provider.ws?.readyState === 1,
+      };
+    },
+
+    deleteCheckpoint({ ref }) {
+      const cp = history.get(ref);
+      history.delete(cp);
+      return describe(cp);
+    },
+  };
+
+  let stopControl = () => {};
+  async function acceptCommands() {
+    if (!history) return;
+    try {
+      stopControl = await serveControl(config, (op, args) => {
+        if (!Object.hasOwn(historyCommands, op)) {
+          throw new Error('the running session is a different version of tracker; restart it');
+        }
+        return historyCommands[op](args);
+      });
+    } catch (err) {
+      warn(`version history commands are unavailable: ${err.message}`);
+    }
+  }
+
   function connectPresence(awareness) {
     awareness.setLocalStateField('user', { name: config.name });
     let lastPeers = '';
@@ -798,6 +971,7 @@ export async function runSync(config) {
   log('synced with relay');
 
   await reconcile(lastBase, lastFiles);
+  await acceptCommands();
   watch();
 
   // Some editors hold unsaved text indefinitely, which makes them invisible to a
@@ -812,6 +986,7 @@ export async function runSync(config) {
     stopping = true;
     log('shutting down');
     stopAutosave();
+    stopControl();
     saveDocNow();
     if (provider.close) await provider.close();
     else provider.destroy();

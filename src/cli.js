@@ -20,6 +20,8 @@ import { DEFAULT_EXCLUDE, DEFAULT_INCLUDE } from './config.js';
 import { CLI_CLIENT_ID, accountsUrlFor, channel, channelName } from './channel.js';
 import { browserLogin } from './oauth.js';
 import { roomKeyFor } from './room-keys.js';
+import { askControl, findControls } from './control.js';
+import { printable } from './history.js';
 import { PROFILE_IDS, applySettings, detectIdes, profileById } from './ide.js';
 import { execFile } from 'node:child_process';
 import {
@@ -136,6 +138,10 @@ const KNOWN_FLAGS = {
   share: ['relay','session','allow','name','detach','d','yes','force','new-key','ide','no-autosave'],
   join: ['relay','root','name','detach','d','yes','force','ide','no-autosave'],
   sync: [],
+  checkpoint: ['root', 'session'],
+  history: ['root', 'session', 'yes'],
+  compare: ['root', 'session'],
+  restore: ['root', 'session', 'yes'],
 };
 
 // An unknown flag used to be collected and ignored, so an old binary meeting a
@@ -612,6 +618,133 @@ async function cmdSync() {
   await runSync({ ...loadConfig(), mode: 'legacy' });
 }
 
+// -- version history --------------------------------------------------------
+
+function currentSession(flags) {
+  const dir = flags.root ? path.resolve(String(flags.root)) : process.cwd();
+  let found = findControls(dir);
+  if (flags.session) found = found.filter((n) => [n.session, `${n.owner}/${n.session}`].includes(flags.session));
+  if (!found.length) {
+    die(
+      `no running session in ${dir}\n` +
+        '  Run this inside the shared folder, or add --root=<path>. The session must be running.',
+    );
+  }
+  if (found.length > 1) {
+    die(`several sessions use this folder, so add one of:\n${found.map((n) => `  --session=${n.owner}/${n.session}`).join('\n')}`);
+  }
+  return found[0];
+}
+
+// Paths are typed relative to where you are, and stored relative to the project.
+function projectPath(note, flags, typed) {
+  const from = fs.realpathSync(flags.root ? path.resolve(String(flags.root)) : process.cwd());
+  const rel = path.relative(note.root, path.resolve(from, typed));
+  if (rel === '') return null;
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) die(`${typed} is outside ${note.root}`);
+  return rel.split(path.sep).join('/');
+}
+
+const describeCheckpoint = (cp) =>
+  `"${printable(cp.name)}" by ${printable(cp.author)}, ${new Date(cp.at).toLocaleString()}`;
+
+function printChanges(changes) {
+  const colour = process.stdout.isTTY && !process.env.NO_COLOR;
+  const codes = { '-': 31, '+': 32, '@': 36 };
+  for (const { path: rel, status, diff } of changes) {
+    console.log(`${status}: ${printable(rel)}`);
+    for (const raw of diff.split('\n')) {
+      const line = raw.split('\t').map(printable).join('\t');
+      console.log(colour && codes[line[0]] ? `\x1b[${codes[line[0]]}m${line}\x1b[0m` : line);
+    }
+    console.log('');
+  }
+}
+
+async function confirm(question, flags) {
+  if (flags.yes) return;
+  if (!process.stdin.isTTY) die('add --yes to confirm when not running in a terminal');
+  const answer = await ask(`${question} [y/N] `);
+  process.stdin.pause();
+  if (answer !== 'y' && answer !== 'yes') {
+    console.log('nothing changed');
+    process.exit(1);
+  }
+}
+
+async function cmdCheckpoint(flags, positional) {
+  if (positional.length !== 1) die('usage: tracker checkpoint "<name>"');
+  const cp = await askControl(currentSession(flags), 'checkpoint', { name: positional[0] });
+  console.log(`✓ checkpoint ${cp.id}  "${printable(cp.name)}"  (${cp.fileCount} file${cp.fileCount === 1 ? '' : 's'})`);
+}
+
+async function cmdHistory(flags, positional) {
+  const note = currentSession(flags);
+  if (positional[0] === 'delete' && positional.length === 2) {
+    const ref = positional[1];
+    const cp = (await askControl(note, 'history', {})).find((c) => ref.length >= 4 && c.id.startsWith(ref));
+    if (!cp) die(`no checkpoint ${ref}; see: tracker history`);
+    await confirm(`Delete ${describeCheckpoint(cp)} for everyone?`, flags);
+    // By full ID, so what is deleted is what was shown.
+    await askControl(note, 'deleteCheckpoint', { ref: cp.id });
+    console.log(`✓ deleted ${cp.id}`);
+    return;
+  }
+  if (positional.length > 1) die('usage: tracker history [path]  or  tracker history delete <id>');
+  const wanted = positional[0] ? projectPath(note, flags, positional[0]) : null;
+  const list = await askControl(note, 'history', { path: wanted });
+  if (!list.length) {
+    console.log(wanted ? `no checkpoints include ${wanted}` : 'no checkpoints yet — make one with: tracker checkpoint "<name>"');
+    return;
+  }
+  for (const cp of list) {
+    const n = `${cp.fileCount} file${cp.fileCount === 1 ? '' : 's'}`;
+    console.log(`${cp.id}  ${new Date(cp.at).toLocaleString()}  ${printable(cp.author)}  ${printable(cp.name)}  (${n}${cp.auto ? ', automatic' : ''})`);
+  }
+}
+
+async function cmdCompare(flags, positional) {
+  const usageText = 'usage: tracker compare <id> [<id>] [path]';
+  if (!positional.length || positional.length > 3) die(usageText);
+  const note = currentSession(flags);
+  const [first, ...rest] = positional;
+  const refs = [first];
+  // A second argument is a checkpoint if one has that ID; write ./name for a file
+  // that happens to look like one.
+  if (rest.length === 2) refs.push(rest.shift());
+  else if (rest.length && /^[0-9a-f]{4,8}$/.test(rest[0])) {
+    const list = await askControl(note, 'history', {});
+    if (list.some((cp) => cp.id.startsWith(rest[0]))) refs.push(rest.shift());
+  }
+  const wanted = rest.length ? projectPath(note, flags, rest[0]) : null;
+  const changes = await askControl(note, 'compare', { refs, path: wanted });
+  if (!changes.length) console.log('no differences');
+  else printChanges(changes);
+}
+
+async function cmdRestore(flags, positional) {
+  const [ref, ...typed] = positional;
+  if (!ref || !typed.length) die('usage: tracker restore <id> <path> [<path>...]');
+  const note = currentSession(flags);
+  const paths = [...new Set(typed.map((p) => projectPath(note, flags, p) ?? die('name the files to restore, not the whole folder')))];
+  const { checkpoint, changes } = await askControl(note, 'previewRestore', { ref, paths });
+  if (!changes.length) {
+    console.log(`already the same as ${describeCheckpoint(checkpoint)}`);
+    return;
+  }
+  printChanges(changes);
+  const what = changes.length === 1 ? printable(changes[0].path) : `${changes.length} files`;
+  await confirm(`Restore ${what} from ${describeCheckpoint(checkpoint)}, for everyone in the session?`, flags);
+  const { restored, undo, online } = await askControl(note, 'restore', { ref: checkpoint.id, paths });
+  for (const rel of restored) console.log(`✓ restored ${printable(rel)}`);
+  if (!online) console.log('  not connected to the relay — others get this once you reconnect');
+  if (undo) {
+    // Relative to here, like the paths that were typed.
+    const args = undo.fileCount === 1 && typed.length === 1 ? (/^[\w./-]+$/.test(typed[0]) ? typed[0] : JSON.stringify(typed[0])) : '<path>';
+    console.log(`  to undo: tracker restore ${undo.id} ${args}`);
+  }
+}
+
 function usage() {
   console.log(`tracker — real-time collaborative file sync
 
@@ -643,6 +776,12 @@ function usage() {
 
   tracker stop [owner/session]         stop a background session (--all for every one)
   tracker logs [owner/session]         show a background session's log (-n=<lines>)
+
+  tracker checkpoint "<name>"          save every shared file under a name
+  tracker history [path]               list checkpoints (delete <id> removes one)
+  tracker compare <id> [<id>] [path]   what changed since, or between two
+  tracker restore <id> <path>...       put back files, for everyone (--yes to skip asking)
+      --root=<path>                    for these four, if not run in the folder
 
   tracker sync -- [legacy flags]       self-hosted shared-secret relay
 
@@ -676,6 +815,14 @@ async function main() {
       return cmdShare(flags, positional);
     case 'join':
       return cmdJoin(flags, positional);
+    case 'checkpoint':
+      return cmdCheckpoint(flags, positional);
+    case 'history':
+      return cmdHistory(flags, positional);
+    case 'compare':
+      return cmdCompare(flags, positional);
+    case 'restore':
+      return cmdRestore(flags, positional);
     case 'sync':
       return cmdSync();
     case 'help':

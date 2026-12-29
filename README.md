@@ -113,8 +113,43 @@ tracker share [path]                 start a session, print an invite
 tracker join <owner/session#key>     attach to an existing session
     --root=<path>                    local directory to sync
 
+tracker checkpoint "<name>"          save every shared file under a name
+tracker history [path]               list checkpoints
+tracker history delete <id>          remove one, for everyone
+tracker compare <id> [<id>] [path]   what changed since it, or between two
+tracker restore <id> <path>...       put back files, for everyone
+    --root=<path>                    for these, if not run inside the folder
+    --yes                            restore and delete: do not ask first
+
 tracker sync -- [legacy flags]       self-hosted shared-secret relay
 ```
+
+### Version history
+
+Anyone in a session can save a named checkpoint and go back to it, file by file.
+The commands talk to the `tracker` already running for the folder, so run them
+inside it while the session is up:
+
+```bash
+tracker checkpoint "before the refactor"
+tracker history
+tracker compare 3f9a1c07 src/App.swift
+tracker restore 3f9a1c07 src/App.swift
+```
+
+`restore` shows the difference and asks first. It arrives for everyone as an
+ordinary edit, so anything a collaborator is typing at that moment is merged in,
+and it saves an automatic checkpoint so it can be undone.
+
+- Checkpoints are encrypted like the files, and last as long as the session does:
+  30 days after it was last used. **Git is still your permanent history.**
+- Everyone who joins, now or later, can read them, including text since deleted.
+- They cover only files that sync, so not images or `project.pbxproj`.
+- A session holds 8 MB of compressed history and the last 10 automatic
+  checkpoints.
+- The author is the name that person's client recorded. Someone holding the invite
+  could fake it.
+- Not available on the legacy shared-secret relay.
 
 ## From source
 
