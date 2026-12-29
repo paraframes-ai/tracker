@@ -1,8 +1,9 @@
 // Room registry and quotas (RFC 001 §9).
 //
-// State is in memory only: room -> set of connections. There is no database, and
-// no Yjs document — the relay cannot build one, because it only ever sees
-// ciphertext.
+// Who is connected is in memory only. Which rooms exist, who may join them, and
+// their sealed updates outlive that when there is a store (see store.js). There
+// is no Yjs document either way — the relay cannot build one, because it only
+// ever sees ciphertext.
 //
 // The quotas are load-bearing rather than hardening. An authenticated WebSocket
 // fan-out service is a general-purpose message bus, and it will be found and
@@ -36,9 +37,11 @@ export const LIMITS = {
 };
 
 export class Rooms {
-  constructor(limits = LIMITS) {
+  constructor(limits = LIMITS, store = null) {
     this.limits = limits;
-    this.rooms = new Map(); // "owner/session" -> { owner, session, conns:Set, allow:Set|null, reaper }
+    this.store = store;
+    // "owner/session" -> { owner, session, conns:Set, allow:Set|null, stored:boolean, reaper }
+    this.rooms = new Map();
     this.byUser = new Map(); // username -> Set<conn>
   }
 
@@ -46,8 +49,26 @@ export class Rooms {
     return `${owner}/${session}`;
   }
 
+  // A stored room exists whether or not anyone is in it. That is what lets a
+  // guest back in after a relay restart while the owner is away.
   get(owner, session) {
-    return this.rooms.get(Rooms.id(owner, session));
+    const live = this.rooms.get(Rooms.id(owner, session));
+    if (live) return live;
+    const saved = this.store?.loadRoom(owner, session);
+    return saved ? this._add({ owner, session, allow: saved.allow, stored: true }) : undefined;
+  }
+
+  _add({ owner, session, allow, stored }) {
+    const room = {
+      owner,
+      session,
+      conns: new Set(),
+      allow: allow ? new Set(allow) : null,
+      stored,
+      reaper: null,
+    };
+    this.rooms.set(Rooms.id(owner, session), room);
+    return room;
   }
 
   countRoomsOwnedBy(username) {
@@ -63,17 +84,48 @@ export class Rooms {
   // Only the namespace owner may create a room under their own name; that makes
   // the namespace self-policing without a reservation system.
   create({ owner, session, allow }) {
-    const id = Rooms.id(owner, session);
-    let room = this.rooms.get(id);
+    const room = this.get(owner, session);
     if (room) {
-      if (allow) room.allow = new Set(allow);
+      if (allow) this.setAllow(room, allow);
       clearTimeout(room.reaper);
       room.reaper = null;
       return room;
     }
-    room = { owner, session, conns: new Set(), allow: allow ? new Set(allow) : null, reaper: null };
-    this.rooms.set(id, room);
-    return room;
+    const stored = this.store?.saveRoom({ owner, session, allow }) ?? false;
+    return this._add({ owner, session, allow, stored });
+  }
+
+  // null lifts the restriction.
+  setAllow(room, allow) {
+    room.allow = allow ? new Set(allow) : null;
+    if (room.stored) this.store.saveRoom(room);
+  }
+
+  // The sealed log this store id names, or null if there is none to use. Only the
+  // owner can start one; a guest can use one whose id they can derive.
+  openLog(room, storeId, { create = false } = {}) {
+    if (!room.stored) return null;
+    return this.store.openLog(room.owner, room.session, storeId, { create });
+  }
+
+  // Returns null if stored, or the reason it was not.
+  appendTo(room, log, frame) {
+    if (this._overStorageLimit(room, frame.length)) return 'storedBytesPerRoom';
+    log.append(frame);
+    return null;
+  }
+
+  compactLog(room, log, covered, frame) {
+    // The old entries and the replacement coexist briefly, so only the size of
+    // the replacement counts here.
+    if (frame.length > this.store.limits.bytesPerRoom) return 'storedBytesPerRoom';
+    log.compact(covered, frame);
+    return null;
+  }
+
+  _overStorageLimit(room, extra) {
+    const used = this.store.roomBytes(room.owner, room.session);
+    return used + extra > this.store.limits.bytesPerRoom;
   }
 
   attach(room, conn) {
@@ -90,10 +142,11 @@ export class Rooms {
     userConns?.delete(conn);
     if (userConns && userConns.size === 0) this.byUser.delete(conn.username);
 
-    // Rooms are ephemeral: once empty, the session is gone after a grace period.
-    // Nothing is lost that git does not already hold, and the next peer to
-    // connect re-seeds from its own disk.
+    // Once empty, the room is dropped from memory after a grace period. A stored
+    // room is loaded again when someone returns; an unstored one is gone, and the
+    // next peer to connect re-seeds from its own disk.
     if (room.conns.size === 0 && !room.reaper) {
+      if (room.stored) this.store.touch(room.owner, room.session);
       room.reaper = setTimeout(() => {
         if (room.conns.size === 0) this.rooms.delete(Rooms.id(room.owner, room.session));
       }, this.limits.idleRoomTtlMs);

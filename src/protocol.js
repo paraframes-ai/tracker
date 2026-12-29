@@ -20,7 +20,20 @@ export const FRAME = {
   AWARENESS: 0x02, // encrypted awareness/presence
   CONTROL: 0x03, // relay -> peer: hello, peer-joined, peer-left, error
   PING: 0x04, // keepalive, either direction
+  STORE: 0x05, // encrypted Yjs state the relay keeps; see below
 };
+
+// STORE frames exist only between a client and a relay whose hello said
+// `store: true`, so older clients and relays never see one.
+//
+//   client -> relay:  [op: 1][body]
+//     OPEN      body = store id (32 bytes). Replays the log, then a `stored`
+//               control frame saying where it ended.
+//     APPEND    body = sealed payload, same layout as CONTENT
+//     SNAPSHOT  body = [covered: u32] sealed payload. Replaces log entries up to
+//               and including `covered`.
+//   relay -> client:  sealed payload, one frame per log entry
+export const STORE_OP = { OPEN: 0, APPEND: 1, SNAPSHOT: 2 };
 
 export const PROTOCOL_VERSION = 1;
 
@@ -32,6 +45,7 @@ export const CLOSE = {
   QUOTA: 4029,
   BAD_FRAME: 4400,
   SERVER_SHUTDOWN: 4500,
+  STORAGE: 4503,
 };
 
 export const isEncrypted = (type) => type === FRAME.CONTENT || type === FRAME.AWARENESS;
@@ -49,14 +63,49 @@ export function decodeFrame(buf) {
   return { type: bytes[0], payload: bytes.subarray(1) };
 }
 
-export function encodeSealed(type, sender, sealed) {
+function sealedPayload(sender, sealed) {
   const name = new TextEncoder().encode(sender);
   if (name.length > 255) throw new Error('sender name too long');
   const payload = new Uint8Array(1 + name.length + sealed.length);
   payload[0] = name.length;
   payload.set(name, 1);
   payload.set(sealed, 1 + name.length);
-  return encodeFrame(type, payload);
+  return payload;
+}
+
+export const encodeSealed = (type, sender, sealed) =>
+  encodeFrame(type, sealedPayload(sender, sealed));
+
+function encodeStore(op, ...parts) {
+  const body = new Uint8Array(1 + parts.reduce((n, p) => n + p.length, 0));
+  body[0] = op;
+  let at = 1;
+  for (const part of parts) {
+    body.set(part, at);
+    at += part.length;
+  }
+  return encodeFrame(FRAME.STORE, body);
+}
+
+export const encodeStoreOpen = (storeId) => encodeStore(STORE_OP.OPEN, storeId);
+
+export const encodeStoreAppend = (sender, sealed) =>
+  encodeStore(STORE_OP.APPEND, sealedPayload(sender, sealed));
+
+export function encodeStoreSnapshot(covered, sender, sealed) {
+  const seq = new Uint8Array(4);
+  new DataView(seq.buffer).setUint32(0, covered);
+  return encodeStore(STORE_OP.SNAPSHOT, seq, sealedPayload(sender, sealed));
+}
+
+export function decodeStore(payload) {
+  if (payload.length < 1) throw new Error('truncated store frame');
+  const op = payload[0];
+  const body = payload.subarray(1);
+  if (op !== STORE_OP.SNAPSHOT) return { op, body };
+  if (body.length < 4) throw new Error('truncated snapshot');
+  const covered = new DataView(body.buffer, body.byteOffset, 4).getUint32(0);
+  return { op, covered, body: body.subarray(4) };
 }
 
 export function decodeSealed(payload) {

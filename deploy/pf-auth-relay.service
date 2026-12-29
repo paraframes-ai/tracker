@@ -38,6 +38,11 @@ Environment=HOST=127.0.0.1
 Environment=PORT=8787
 Environment=TRACKER_JWT_PRIVATE_KEY_FILE=/etc/tracker-jwt.pem
 
+# Creates /var/lib/tracker-relay, owned by User=, and passes its path to the
+# relay, which keeps encrypted sessions there across restarts.
+StateDirectory=tracker-relay
+StateDirectoryMode=0700
+
 # TRACKER_DEV_AUTH is deliberately NOT set. It would expose /v1/auth/dev, which
 # mints a token for any username with no verification whatsoever — fine for a
 # local test, a full authentication bypass anywhere else.

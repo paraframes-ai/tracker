@@ -36,8 +36,7 @@ deployments.
 
 - Forward secrecy. Compromise of a room key exposes that session's traffic.
   Rotation means issuing a new invite.
-- Persistent rooms. Sessions stay memory-only (see §11 — persistence is
-  compatible with this design, just deferred).
+- ~~Persistent rooms.~~ Added since; see §9.1.
 - Non-GitHub identity. Deliberately deferred; §5.5 keeps the door open.
 - Hiding metadata. The operator sees usernames, room names, sizes, and timing.
   See §10.
@@ -184,6 +183,7 @@ Binary frames, one-byte type tag:
 | `0x02` | peer ↔ peer | Encrypted awareness/presence | No — opaque |
 | `0x03` | relay → peer | Control: peer joined/left, errors, quota | Plaintext |
 | `0x04` | both | Keepalive ping/pong | Plaintext |
+| `0x05` | both | Encrypted Yjs state for the relay to keep (§9.1) | No — opaque |
 
 `0x01` and `0x02` are fanned out unmodified to every other peer in the room.
 Control frames (`0x03`) are plaintext and intentionally so: presence requires
@@ -222,7 +222,8 @@ key agreement between peers.
 
 ## 9. Relay responsibilities and quotas
 
-State is in-memory only: room → set of connections. No database in v1.
+Who is connected is in memory only: room → set of connections. What is kept
+beyond that is in §9.1.
 
 An authenticated fan-out service is a general-purpose message bus, and it will
 be found and abused. Quotas are load-bearing, not hardening:
@@ -243,6 +244,33 @@ with a specific code — never a silent drop.
 These numbers are opening guesses and should be revised against real traffic
 before any public launch.
 
+### 9.1 Stored sessions
+
+*Added after v1.* A relay with somewhere to write (`TRACKER_DATA_DIR`) keeps each
+session's sealed updates, so that it survives everyone leaving and relay restarts.
+
+- The relay's `hello` says `store: true`. Clients and relays that predate this
+  never exchange a `0x05` frame.
+- The client sends `OPEN` with a **store id**, `HKDF-SHA256(room key, owner,
+  session)`. The relay replays the matching log and says where it ended. The id
+  shows that the client holds the room key without revealing it, and the relay
+  keeps only its hash. Someone who merely knows a session's name can therefore
+  neither fetch, extend, nor erase its log.
+- Only the owner can start a log. Anyone with the key can `APPEND` to it.
+- After a replay, a client sends whatever its document has and the log lacks.
+- The relay cannot merge ciphertext, so clients compact: having just read the log
+  up to entry *n*, one sends a `SNAPSHOT` that replaces entries up to *n*.
+- The allowlist is stored in the clear, as the relay has to enforce it.
+
+| Limit | Value |
+| --- | --- |
+| Stored bytes per room | 128 MiB |
+| Stored rooms per user | 20 |
+| Kept after last use | 30 days |
+
+Beyond a storage limit, live sync continues and the client is told that the
+session is not being kept.
+
 ## 10. Threat model
 
 | Actor | Can | Cannot |
@@ -258,6 +286,11 @@ before any public launch.
 reveals working hours. Worth stating plainly in user-facing docs rather than
 implying that "end-to-end encrypted" means nothing leaks.
 
+**Stored sessions** (§9.1) give the relay operator, or anyone who takes its disk,
+ciphertext to keep. It is useless without a room key, but a key that leaks later
+opens it. An operator can also withhold stored updates; participants' own copies
+still merge when they next meet.
+
 **Compromised relay** can drop, delay, or reorder frames, and can replay them
 (§8). It cannot forge or read content. Denial of service is always available to
 the operator.
@@ -271,9 +304,8 @@ the operator.
   instance disables account features and falls back to shared-secret mode.
 - Config precedence is unchanged: CLI flags → env → `pf-sync.config.json` →
   defaults.
-- **Persistence remains compatible.** Because the relay stores opaque blobs, a
-  future persistent-room feature can retain ciphertext without gaining the
-  ability to read it.
+- **Persistence** (§9.1) retains ciphertext without gaining the ability to read
+  it.
 
 ## 12. CLI surface
 

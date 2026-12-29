@@ -17,10 +17,10 @@
  *   - 'e2e'    hosted/authenticated relay, end-to-end encrypted (RFC 001)
  *   - 'legacy' the original shared-secret relay (src/relay.cjs), unencrypted
  *
- * IMPORTANT baseline rule: before starting the daemon, both developers should
- * be on the same git commit with a clean working tree (a normal `git pull`).
- * The live layer keeps you in sync from that shared starting point; it is not
- * a way to reconcile two piles of divergent offline work.
+ * IMPORTANT baseline rule: before joining a session for the first time, both
+ * developers should be on the same git commit with a clean working tree (a normal
+ * `git pull`). After that, each side remembers what it last had in common with
+ * the session, so edits made while away are merged on return (see saved-doc.js).
  */
 
 import { execFile } from 'node:child_process';
@@ -38,11 +38,15 @@ import { detectEol, fromLf, platformEol, toLf } from './eol.js';
 import { EncryptedProvider } from './provider.js';
 import { notify } from './notify.js';
 import { startAutosave } from './autosave.js';
+import { loadSavedDoc, writeSavedDoc } from './saved-doc.js';
+import { docFile } from './session-state.js';
 
 // Transactions we originate from local disk carry this origin, so the CRDT
 // observer can tell "the other dev edited this" from "I just mirrored my own
 // disk change into the CRDT" and avoid writing our own edits back to disk.
 const LOCAL = 'local-disk';
+const RESTORED = 'restored';
+const SAVE_DOC_DELAY_MS = 500;
 
 const MAX_TEXT_BYTES = 2 * 1024 * 1024; // skip anything larger; not a source file
 
@@ -150,7 +154,7 @@ export async function runSync(config) {
   const excludeMatch = picomatch(config.exclude, { dot: true });
   const shouldSync = (rel) => rel !== '' && includeMatch(rel) && !excludeMatch(rel);
 
-  const observed = new Map(); // rel -> observer fn (so we don't double-attach)
+  const observed = new Map(); // rel -> { ytext, obs } (so we don't double-attach)
   const writeTimers = new Map();
   // Each file keeps whatever line ending it already had on *this* machine. The
   // CRDT holds LF only; see src/eol.js for why.
@@ -177,6 +181,40 @@ export async function runSync(config) {
   // against.
   const preRemoteByFile = new Map();
   const dmp = new DiffMatchPatch();
+  // The text each file is known to have on this disk. baseByFile runs ahead of it
+  // while a merged result is waiting to be written.
+  const onDisk = new Map();
+  // Until reconcile() has compared the disk with the shared state, remote changes
+  // are only noted here. Writing them straight away would overwrite local edits
+  // nobody has looked at yet.
+  let live = false;
+  const deferred = new Set();
+  // Files whose shared copy was replaced by someone else's, so whatever is on
+  // this disk was never merged into it.
+  const replaced = new Set();
+
+  const savedDocFile =
+    config.mode === 'legacy' ? null : docFile(config.owner, config.session, config.root);
+  let saveTimer = null;
+  let saveFailed = false;
+
+  function saveDocNow({ reconciling = false } = {}) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    // Before reconcile() the previous save is still the accurate one.
+    if (!savedDocFile || !(live || reconciling)) return;
+    try {
+      writeSavedDoc(savedDocFile, doc, onDisk);
+      saveFailed = false;
+    } catch (err) {
+      if (!saveFailed) warn(`could not save session state: ${err.message}`);
+      saveFailed = true;
+    }
+  }
+
+  function saveDocSoon() {
+    saveTimer ??= setTimeout(saveDocNow, SAVE_DOC_DELAY_MS);
+  }
 
   // Did a remote write introduce text that this saved buffer clearly never saw?
   // If so the editor is stale and its save must be merged, not trusted. If the
@@ -285,6 +323,10 @@ export async function runSync(config) {
   }
 
   function scheduleDiskWrite(rel) {
+    if (!live) {
+      deferred.add(rel);
+      return;
+    }
     clearTimeout(writeTimers.get(rel));
     writeTimers.set(
       rel,
@@ -314,32 +356,55 @@ export async function runSync(config) {
     if (cur !== null) preRemoteByFile.set(rel, toLf(cur));
     // Compare in the CRDT's space, not the disk's, or a CRLF file would look
     // different on every single check and rewrite forever.
-    if (cur !== null && toLf(cur) === content) return; // already current (also swallows our own echo)
+    if (cur !== null && toLf(cur) === content) {
+      onDisk.set(rel, content);
+      replaced.delete(rel);
+      return; // already current (also swallows our own echo)
+    }
+    if (replaced.delete(rel) && cur !== null) {
+      warn(
+        `${rel}: a collaborator created this file too — keeping theirs, ` +
+          `your version saved to .pf-sync-trash/`,
+      );
+      await backupToTrash(rel);
+    }
     const eol = eolByFile.get(rel) ?? (cur !== null ? detectEol(cur) : null) ?? platformEol();
     eolByFile.set(rel, eol);
     await fsp.mkdir(path.dirname(abs), { recursive: true });
     await fsp.writeFile(abs, fromLf(content, eol), 'utf8');
     baseByFile.set(rel, content);
+    onDisk.set(rel, content);
+    saveDocSoon();
     log(`⇩ ${rel}`);
   }
 
   // Attach an observer to a file's Y.Text so remote edits get written to disk.
   function ensureObserved(rel) {
-    if (observed.has(rel)) return;
     const ytext = files.get(rel);
-    if (!ytext) return;
+    const previous = observed.get(rel);
+    if (!ytext || previous?.ytext === ytext) return;
+    previous?.ytext.unobserve(previous.obs);
     const obs = (_event, tr) => {
       if (tr.origin === LOCAL) return; // our own disk-originated edit; disk is current
       scheduleDiskWrite(rel);
     };
     ytext.observe(obs);
-    observed.set(rel, obs);
+    observed.set(rel, { ytext, obs });
+  }
+
+  function trashDeleted(rel) {
+    onDisk.delete(rel);
+    return moveToTrash(rel)
+      .then(() => log(`🗑  ${rel} (deleted by peer → moved to .pf-sync-trash)`))
+      .catch((err) => warn(`trash ${rel}: ${err.message}`));
   }
 
   // React to files being created/deleted in the shared doc by the other dev.
   files.observe((event, tr) => {
     for (const [key, change] of event.keys) {
-      if (change.action === 'add') {
+      // 'update' is a file replaced wholesale: two people created the same path
+      // separately and Yjs kept one of the two.
+      if (change.action === 'add' || change.action === 'update') {
         // The exclude list has to apply to *incoming* files too, not only to what
         // we upload. Otherwise a peer whose root is wrong — a home directory, say
         // — writes their .config/, .ssh/ and .env straight onto our disk, and our
@@ -352,13 +417,15 @@ export async function runSync(config) {
           continue;
         }
         ensureObserved(key);
-        if (tr.origin !== LOCAL) scheduleDiskWrite(key);
+        if (tr.origin !== LOCAL) {
+          if (live && change.action === 'update') replaced.add(key);
+          scheduleDiskWrite(key);
+        }
       } else if (change.action === 'delete') {
         observed.delete(key);
         if (tr.origin !== LOCAL) {
-          moveToTrash(key)
-            .then(() => log(`🗑  ${key} (deleted by peer → moved to .pf-sync-trash)`))
-            .catch((err) => warn(`trash ${key}: ${err.message}`));
+          if (live) trashDeleted(key);
+          else deferred.add(key);
         }
       }
     }
@@ -378,6 +445,7 @@ export async function runSync(config) {
     const read = await readText(abs);
     if (read === null) return;
     if (read.eol) eolByFile.set(rel, read.eol);
+    onDisk.set(rel, read.text);
 
     let ytext = files.get(rel);
     if (!ytext) {
@@ -404,22 +472,7 @@ export async function runSync(config) {
     // Distinguishing them is the whole difficulty; see editorLooksStale.
     const base = editorLooksStale(local, pre, agreed) ? pre : agreed;
 
-    // Nothing arrived from a peer since we last agreed, so the saved file is a
-    // straightforward advance on the shared state.
-    if (remote === base) {
-      setYText(ytext, local);
-      baseByFile.set(rel, local);
-      return;
-    }
-
-    // Otherwise both sides moved. Treating the saved file as truth here is what
-    // silently erased peers' edits: an editor writes the whole buffer, including
-    // the parts it never saw change. So publish only *this* editor's delta
-    // (base -> local) applied on top of the shared state.
-    const patches = dmp.patch_make(base, local);
-    const [merged, applied] = dmp.patch_apply(patches, remote);
-    const clean = applied.every(Boolean);
-
+    const { merged, clean } = mergeLocal(base, local, remote);
     if (!clean) {
       // Genuinely overlapping edits. Keep a copy of what this machine saved
       // before the merge replaces it, so nothing is lost silently.
@@ -437,9 +490,22 @@ export async function runSync(config) {
     if (merged !== local) scheduleDiskWrite(rel);
   }
 
+  // The shared text with this machine's edits (base -> local) applied to it.
+  function mergeLocal(base, local, remote) {
+    // Nothing arrived from a peer since we last agreed, so the local file is a
+    // straightforward advance on the shared state.
+    if (remote === base) return { merged: local, clean: true };
+    // Otherwise both sides moved. Treating the local file as truth here is what
+    // silently erased peers' edits: an editor writes the whole buffer, including
+    // the parts it never saw change. So take only its delta.
+    const [merged, applied] = dmp.patch_apply(dmp.patch_make(base, local), remote);
+    return { merged, clean: applied.every(Boolean) };
+  }
+
   function onLocalUnlink(abs) {
     const rel = toRel(abs);
     if (!shouldSync(rel)) return;
+    onDisk.delete(rel);
     if (!files.has(rel)) return;
     doc.transact(() => files.delete(rel), LOCAL);
     log(`✖ ${rel} (deleted locally → removed for peer)`);
@@ -448,39 +514,108 @@ export async function runSync(config) {
   // -------------------------------------------------------------------------
   // startup
   // -------------------------------------------------------------------------
-  async function reconcile() {
+  //
+  // Bring the disk and the shared state together. `lastBase` is what this disk
+  // held when we last left the session (null on a first join), and `lastFiles`
+  // the files the session had then.
+  async function reconcile(lastBase, lastFiles) {
     const disk = await scanDisk();
-    const crdtKeys = new Set(files.keys());
+    // Not in the scan does not mean gone: it may be ignored, binary or too large.
+    const missing = (rel) => !disk.has(rel) && !fs.existsSync(toAbs(rel));
+    // If nothing we had is left, the folder was emptied or re-created. That is
+    // not a request to delete the project for everyone.
+    const folderIntact = lastBase !== null && [...lastBase.keys()].some((rel) => disk.has(rel));
 
-    // Files the shared doc already has: shared copy is source of truth.
-    for (const rel of crdtKeys) {
-      ensureObserved(rel);
-      const remote = files.get(rel).toString();
-      baseByFile.set(rel, remote);
-      if (!disk.has(rel)) {
-        await writeToDisk(rel); // peer has a file we don't — pull it down
-      } else if (disk.get(rel) !== remote) {
-        warn(
-          `${rel}: your local copy differs from the shared copy at startup — ` +
-            `adopting the shared version (your local copy saved to .pf-sync-trash). ` +
-            `Tip: git pull to a clean tree before starting to avoid this.`,
-        );
-        await backupToTrash(rel);
-        await writeToDisk(rel);
+    // Decide everything in one go, with no awaits, so that remote changes cannot
+    // land halfway through. The disk work follows.
+    const work = [];
+    doc.transact(() => {
+      for (const rel of [...files.keys()]) {
+        if (!shouldSync(rel)) continue;
+        const ytext = files.get(rel);
+        const shared = ytext.toString();
+        const local = disk.get(rel);
+        const base = lastBase?.get(rel);
+        ensureObserved(rel);
+        baseByFile.set(rel, shared);
+
+        if (local === shared) {
+          onDisk.set(rel, local);
+        } else if (local === undefined) {
+          if (folderIntact && base === shared && missing(rel)) {
+            files.delete(rel);
+            observed.delete(rel);
+            log(`✖ ${rel} (deleted here while away → removed for peers)`);
+          } else {
+            work.push(async () => {
+              if (!missing(rel)) await backupToTrash(rel);
+              await writeToDisk(rel);
+            });
+          }
+        } else if (local === base) {
+          onDisk.set(rel, local);
+          work.push(() => writeToDisk(rel)); // only others changed it
+        } else if (base === undefined) {
+          work.push(async () => {
+            warn(
+              `${rel}: your local copy differs from the shared copy at startup — ` +
+                `adopting the shared version (your local copy saved to .pf-sync-trash). ` +
+                `Tip: git pull to a clean tree before starting to avoid this.`,
+            );
+            await backupToTrash(rel);
+            await writeToDisk(rel);
+          });
+        } else {
+          const { merged, clean } = mergeLocal(base, local, shared);
+          setYText(ytext, merged);
+          baseByFile.set(rel, merged);
+          onDisk.set(rel, local);
+          log(`⇧ ${rel} (edited here while away${merged === local ? '' : ' → merged'})`);
+          work.push(async () => {
+            if (!clean) {
+              warn(
+                `${rel}: your edits while away overlapped a collaborator's — merged, ` +
+                  `your version saved to .pf-sync-trash/`,
+              );
+              await backupToTrash(rel);
+            }
+            await writeToDisk(rel);
+          });
+        }
       }
-    }
 
-    // Files only we have: contribute them to the shared doc.
-    for (const [rel, content] of disk) {
-      if (crdtKeys.has(rel)) continue;
-      doc.transact(() => {
+      for (const [rel, content] of disk) {
+        if (files.has(rel)) continue;
+        // We had it, the session had it, and now the session does not: deleted by
+        // someone while we were away. An edit of ours since then outranks that.
+        if (lastFiles.has(rel) && lastBase?.get(rel) === content) {
+          work.push(() => trashDeleted(rel));
+          continue;
+        }
         const ytext = new Y.Text();
         ytext.insert(0, content);
         files.set(rel, ytext);
-      }, LOCAL);
-      ensureObserved(rel);
-      baseByFile.set(rel, content);
+        ensureObserved(rel);
+        baseByFile.set(rel, content);
+        onDisk.set(rel, content);
+      }
+    }, LOCAL);
+    // Deletions are handled above; what is noted from here on is news.
+    deferred.clear();
+    // Our edits are merged from this point on. If we are killed before the disk
+    // work is done, they must not be merged a second time.
+    saveDocNow({ reconciling: true });
+
+    for (const step of work) await step();
+
+    live = true;
+    for (const rel of deferred) {
+      if (files.has(rel)) scheduleDiskWrite(rel);
+      else if (onDisk.has(rel)) trashDeleted(rel);
     }
+    deferred.clear();
+    saveDocNow();
+    doc.on('update', saveDocSoon);
 
     log(`reconciled: ${files.size} file(s) in the shared session`);
   }
@@ -536,6 +671,11 @@ export async function runSync(config) {
       : 'not a git repo — falling back to the default exclude list',
   );
 
+  // Load what we had before connecting, so that edits of ours which never reached
+  // the relay go out with the first exchange.
+  const lastBase = savedDocFile ? loadSavedDoc(savedDocFile, doc, RESTORED) : null;
+  const lastFiles = new Set(files.keys());
+
   let provider;
   if (config.mode === 'legacy') {
     // The original unencrypted shared-secret relay. Kept working on purpose so
@@ -576,12 +716,23 @@ export async function runSync(config) {
     provider.on('peer-key-mismatch', (peer) =>
       warn(`ignoring ${peer}: their invite key does not match this session`),
     );
+    provider.on('error', (err) => warn(`sync: ${err.message}`));
+    provider.on('room-gone', () =>
+      warn('the relay no longer has this session — waiting for its owner to share it again'),
+    );
+    provider.on('not-stored', (reason) =>
+      warn(`the relay is not keeping this session's latest changes (${reason})`),
+    );
+    provider.on('stored-entry-unreadable', (sender) =>
+      warn(`skipped a damaged stored update from ${sender}`),
+    );
     provider.on('sync-timeout', () =>
       warn('no peer sent its state within 10s — proceeding with local files as the baseline'),
     );
     provider.on('fatal', ({ code, reason }) => {
       console.error(`[${stamp()}] ✖ ${reason} (${code})`);
       notify('ParaFrames Live — session stopped', reason);
+      saveDocNow();
       process.exit(1);
     });
     await provider.connect();
@@ -596,7 +747,7 @@ export async function runSync(config) {
   });
   log('synced with relay');
 
-  await reconcile();
+  await reconcile(lastBase, lastFiles);
   watch();
 
   // Some editors hold unsaved text indefinitely, which makes them invisible to a
@@ -605,10 +756,15 @@ export async function runSync(config) {
     ? startAutosave({ ide: config.autosave, log, warn })
     : () => {};
 
-  const shutdown = () => {
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
     log('shutting down');
     stopAutosave();
-    provider.destroy();
+    saveDocNow();
+    if (provider.close) await provider.close();
+    else provider.destroy();
     process.exit(0);
   };
   process.on('SIGINT', shutdown);

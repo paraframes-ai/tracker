@@ -626,7 +626,8 @@ function usage() {
 
   tracker share [path]                 start a session, print an invite
       --session=<name>                 default: basename of path
-      --allow=<user,...>               restrict joins by username
+      --allow=<user,...>               restrict joins by username; remembered
+                                       for the session, --allow=* lifts it
       --name=<label>                   display name for presence
       --detach                         run in the background, free the terminal
       --new-key                        rotate the invite key for this project
