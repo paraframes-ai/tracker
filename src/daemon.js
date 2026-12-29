@@ -49,6 +49,8 @@ const RESTORED = 'restored';
 const SAVE_DOC_DELAY_MS = 500;
 
 const MAX_TEXT_BYTES = 2 * 1024 * 1024; // skip anything larger; not a source file
+const DISK_WRITE_DELAY_MS = 50;
+const MAX_WRITE_DEFERRALS = 60; // about 3s, far longer than the watcher needs
 
 const execFileP = promisify(execFile);
 
@@ -180,10 +182,13 @@ export async function runSync(config) {
   // this, not the file on disk, is the base its next save should be judged
   // against.
   const preRemoteByFile = new Map();
+  // The disk content we have already dealt with: published, or written ourselves.
+  // Anything else on disk is a save the watcher has not reported yet, which must
+  // not be overwritten. Also saved between runs, as what we last had in common
+  // with the session (see saved-doc.js).
+  const seenOnDisk = new Map();
+  const deferredWrites = new Map(); // rel -> how often a write has waited for that
   const dmp = new DiffMatchPatch();
-  // The text each file is known to have on this disk. baseByFile runs ahead of it
-  // while a merged result is waiting to be written.
-  const onDisk = new Map();
   // Until reconcile() has compared the disk with the shared state, remote changes
   // are only noted here. Writing them straight away would overwrite local edits
   // nobody has looked at yet.
@@ -204,7 +209,7 @@ export async function runSync(config) {
     // Before reconcile() the previous save is still the accurate one.
     if (!savedDocFile || !(live || reconciling)) return;
     try {
-      writeSavedDoc(savedDocFile, doc, onDisk);
+      writeSavedDoc(savedDocFile, doc, seenOnDisk);
       saveFailed = false;
     } catch (err) {
       if (!saveFailed) warn(`could not save session state: ${err.message}`);
@@ -333,7 +338,7 @@ export async function runSync(config) {
       setTimeout(() => {
         writeTimers.delete(rel);
         writeToDisk(rel).catch((err) => warn(`write ${rel}: ${err.message}`));
-      }, 50),
+      }, DISK_WRITE_DELAY_MS),
     );
   }
 
@@ -351,13 +356,32 @@ export async function runSync(config) {
     } catch {
       /* new file */
     }
+    // A save made just before this write is on disk but not yet in the CRDT (the
+    // watcher waits for files to settle). Leave it for onLocalUpsert to merge,
+    // which schedules this write again. If it is never picked up, keep a copy.
+    const unseen =
+      cur !== null &&
+      toLf(cur) !== content &&
+      seenOnDisk.has(rel) &&
+      toLf(cur) !== seenOnDisk.get(rel);
+    if (unseen) {
+      const waited = deferredWrites.get(rel) ?? 0;
+      if (waited < MAX_WRITE_DEFERRALS) {
+        deferredWrites.set(rel, waited + 1);
+        scheduleDiskWrite(rel);
+        return;
+      }
+      await backupToTrash(rel);
+      warn(`${rel}: replaced a local change that could not be merged — saved to .pf-sync-trash/`);
+    }
+    deferredWrites.delete(rel);
     // Remember what an unreloaded editor would still be holding, before we
     // replace it on disk.
     if (cur !== null) preRemoteByFile.set(rel, toLf(cur));
     // Compare in the CRDT's space, not the disk's, or a CRLF file would look
     // different on every single check and rewrite forever.
     if (cur !== null && toLf(cur) === content) {
-      onDisk.set(rel, content);
+      seenOnDisk.set(rel, content);
       replaced.delete(rel);
       return; // already current (also swallows our own echo)
     }
@@ -372,8 +396,8 @@ export async function runSync(config) {
     eolByFile.set(rel, eol);
     await fsp.mkdir(path.dirname(abs), { recursive: true });
     await fsp.writeFile(abs, fromLf(content, eol), 'utf8');
+    seenOnDisk.set(rel, content);
     baseByFile.set(rel, content);
-    onDisk.set(rel, content);
     saveDocSoon();
     log(`⇩ ${rel}`);
   }
@@ -393,7 +417,7 @@ export async function runSync(config) {
   }
 
   function trashDeleted(rel) {
-    onDisk.delete(rel);
+    seenOnDisk.delete(rel);
     return moveToTrash(rel)
       .then(() => log(`🗑  ${rel} (deleted by peer → moved to .pf-sync-trash)`))
       .catch((err) => warn(`trash ${rel}: ${err.message}`));
@@ -445,7 +469,7 @@ export async function runSync(config) {
     const read = await readText(abs);
     if (read === null) return;
     if (read.eol) eolByFile.set(rel, read.eol);
-    onDisk.set(rel, read.text);
+    seenOnDisk.set(rel, read.text);
 
     let ytext = files.get(rel);
     if (!ytext) {
@@ -505,7 +529,7 @@ export async function runSync(config) {
   function onLocalUnlink(abs) {
     const rel = toRel(abs);
     if (!shouldSync(rel)) return;
-    onDisk.delete(rel);
+    seenOnDisk.delete(rel);
     if (!files.has(rel)) return;
     doc.transact(() => files.delete(rel), LOCAL);
     log(`✖ ${rel} (deleted locally → removed for peer)`);
@@ -540,7 +564,7 @@ export async function runSync(config) {
         baseByFile.set(rel, shared);
 
         if (local === shared) {
-          onDisk.set(rel, local);
+          seenOnDisk.set(rel, local);
         } else if (local === undefined) {
           if (folderIntact && base === shared && missing(rel)) {
             files.delete(rel);
@@ -553,7 +577,7 @@ export async function runSync(config) {
             });
           }
         } else if (local === base) {
-          onDisk.set(rel, local);
+          seenOnDisk.set(rel, local);
           work.push(() => writeToDisk(rel)); // only others changed it
         } else if (base === undefined) {
           work.push(async () => {
@@ -569,7 +593,7 @@ export async function runSync(config) {
           const { merged, clean } = mergeLocal(base, local, shared);
           setYText(ytext, merged);
           baseByFile.set(rel, merged);
-          onDisk.set(rel, local);
+          seenOnDisk.set(rel, local);
           log(`⇧ ${rel} (edited here while away${merged === local ? '' : ' → merged'})`);
           work.push(async () => {
             if (!clean) {
@@ -597,7 +621,7 @@ export async function runSync(config) {
         files.set(rel, ytext);
         ensureObserved(rel);
         baseByFile.set(rel, content);
-        onDisk.set(rel, content);
+        seenOnDisk.set(rel, content);
       }
     }, LOCAL);
     // Deletions are handled above; what is noted from here on is news.
@@ -611,7 +635,7 @@ export async function runSync(config) {
     live = true;
     for (const rel of deferred) {
       if (files.has(rel)) scheduleDiskWrite(rel);
-      else if (onDisk.has(rel)) trashDeleted(rel);
+      else if (seenOnDisk.has(rel)) trashDeleted(rel);
     }
     deferred.clear();
     saveDocNow();
@@ -629,8 +653,9 @@ export async function runSync(config) {
     watcher
       .on('add', (p) => onLocalUpsert(p).catch((e) => warn(e.message)))
       .on('change', (p) => onLocalUpsert(p).catch((e) => warn(e.message)))
-      .on('unlink', (p) => onLocalUnlink(p));
-    log(`watching ${config.root}`);
+      .on('unlink', (p) => onLocalUnlink(p))
+      // Only now are edits actually picked up; saying so any earlier is a lie.
+      .on('ready', () => log(`watching ${config.root}`));
   }
 
   function connectPresence(awareness) {

@@ -144,7 +144,6 @@ export async function world(t) {
               return proc.out.includes('watching ');
             },
           );
-          await sleep(250); // chokidar's first pass over the tree
           return proc;
         },
         share: (...extra) =>

@@ -61,6 +61,15 @@ tracker login
 tracker share ~/Projects/ParaFrames
 ```
 
+`login` opens your browser to sign in with your account on the git server, a
+[Forgejo](https://forgejo.org) instance (`git.paraframes.org` by default). A
+GitHub account does not work here. On a machine with no browser, create an access
+token in your Forgejo settings and pipe it in:
+
+```bash
+printf '%s' "$TOKEN" | tracker login --forgejo-token
+```
+
 `share` prints an invite:
 
 ```
@@ -86,7 +95,12 @@ additionally restricts joins to named accounts.
 ### Commands
 
 ```
-tracker login [--dev=<username>]     authenticate (GitHub device flow)
+tracker login                        sign in through your browser (Forgejo)
+    --git-host=<url>                 Forgejo server to sign in against
+    --forgejo-token[=<token>]        use an access token instead of a browser
+                                     (omit the value to read it from stdin)
+    --dev=<username>                 local testing only; relay needs
+                                     TRACKER_DEV_AUTH=1
 tracker logout                       forget the stored token
 tracker whoami                       print the authenticated username
 tracker status                       show auth and config state
@@ -110,6 +124,9 @@ Requires Node.js ≥ 20 (WebCrypto is used for encryption).
 npm install
 node src/cli.js login
 ```
+
+Run the tests with `npm test`. They start a relay and two sync daemons on
+localhost, so no account or network access is needed.
 
 ## Configuration
 

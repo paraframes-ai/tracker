@@ -10,7 +10,7 @@ There are two options, and they are not equivalent:
 | --- | --- | --- |
 | Entry point | `src/relay.cjs` | `src/server/index.js` |
 | Encryption | None — relay sees plaintext | End-to-end; relay sees ciphertext |
-| Auth | One shared `PF_RELAY_TOKEN` | Per-user tokens (GitHub or dev) |
+| Auth | One shared `PF_RELAY_TOKEN` | Per-user tokens (Forgejo or dev) |
 | Addressing | `--room=<name>` | `owner/session` + invite key |
 | Client | `tracker sync` / `npm run sync` | `tracker share` / `tracker join` |
 | Needs a private network | Strongly recommended | No |
@@ -184,20 +184,35 @@ Put it behind a TLS terminator (Caddy, nginx, a cloud load balancer) so clients
 can use `wss://`. Content is already end-to-end encrypted, but TLS still protects
 the bearer token and the metadata.
 
-### GitHub login
+### Signing in
 
-`tracker login` needs an OAuth app with **device flow enabled**, and the client
-id passed to the CLI:
+`tracker login` signs in against a Forgejo server, so the relay has to accept
+Forgejo identities. It does not by default: `TRACKER_AUTH` defaults to `github`,
+which only the web dashboard still uses.
+
+| Env (relay) | Meaning |
+| --- | --- |
+| `TRACKER_AUTH=forgejo` | Accept Forgejo accounts. Required for `tracker login` |
+| `TRACKER_FORGEJO_API` | Forgejo URL as seen from the relay (default `http://127.0.0.1:3000`) |
+
+The simplest way in is an access token from your Forgejo settings:
 
 ```bash
-export TRACKER_GITHUB_CLIENT_ID=Iv1.xxxxxxxxxxxx
-tracker login --relay=wss://relay.example.com
+printf '%s' "$TOKEN" | tracker login --forgejo-token --relay=wss://relay.example.com
 ```
 
-No client secret is involved and no scopes are requested — the relay uses the
-resulting GitHub token once to resolve your login, then discards it.
+For browser sign-in, register a public OAuth2 application in Forgejo with the
+redirect URIs `http://127.0.0.1:53682/callback`, `http://127.0.0.1:53683/callback`
+and `http://127.0.0.1:53684/callback`, then:
 
-### Local testing without an OAuth app
+```bash
+export TRACKER_CLI_CLIENT_ID=<client id>
+tracker login --git-host=https://git.example.com --relay=wss://relay.example.com
+```
+
+The relay uses the Forgejo token once to look up your username, then discards it.
+
+### Local testing without a Forgejo server
 
 ```bash
 # terminal 1
