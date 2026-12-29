@@ -728,7 +728,7 @@ export async function runSync(config) {
       await new Promise((r) => setTimeout(r, 200));
       const disk = await scanDisk();
       const pending = [...disk].some(([rel, text]) => seenOnDisk.get(rel) !== text);
-      if (!pending && !writeTimers.size) return;
+      if (!pending && !writeTimers.size && !writing.size) return;
     } while (Date.now() < deadline);
   }
 

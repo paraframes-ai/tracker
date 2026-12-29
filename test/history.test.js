@@ -8,7 +8,7 @@ import * as Y from 'yjs';
 import { generateRoomKey, toBase64Url } from '../src/crypto.js';
 import { History, printable } from '../src/history.js';
 import { unifiedDiff } from '../src/line-diff.js';
-import { sleep, waitFor, world } from './helpers.js';
+import { sleep, waitFor, world } from '../test-support/helpers.js';
 
 const V1 = 'line one\nline two\n';
 const V2 = `${V1}a later paragraph\n`;
