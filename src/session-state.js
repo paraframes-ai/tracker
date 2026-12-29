@@ -31,6 +31,8 @@ export const logFile = (owner, session, root) =>
   path.join(stateDir(), `${keyFor(owner, session, root)}.log`);
 export const docFile = (owner, session, root) =>
   path.join(stateDir(), `${keyFor(owner, session, root)}.doc`);
+export const controlFile = (owner, session, root) =>
+  path.join(stateDir(), `${keyFor(owner, session, root)}.control`);
 
 export async function ensureStateDir() {
   await fsp.mkdir(stateDir(), { recursive: true, mode: 0o700 });
