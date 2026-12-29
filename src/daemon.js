@@ -274,7 +274,7 @@ export async function runSync(config) {
     if (gitSet) {
       for (const rel of gitSet) {
         if (!shouldSync(rel)) continue;
-        const read = await readText(toAbs(rel));
+        const read = await readSettledText(rel, toAbs(rel));
         if (read !== null) {
           acc.set(rel, read.text);
           if (read.eol) eolByFile.set(rel, read.eol);
@@ -294,7 +294,7 @@ export async function runSync(config) {
       if (entry.isDirectory()) {
         await walkDisk(abs, acc);
       } else if (entry.isFile() && shouldSync(rel)) {
-        const read = await readText(abs);
+        const read = await readSettledText(rel, abs);
         if (read !== null) {
           acc.set(rel, read.text);
           if (read.eol) eolByFile.set(rel, read.eol);

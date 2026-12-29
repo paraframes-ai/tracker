@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, test } from 'node:test';
 
 import { deriveStoreId, generateRoomKey, toBase64Url } from '../src/crypto.js';
-import { sleep, waitFor, world } from './helpers.js';
+import { sleep, waitFor, world } from '../test-support/helpers.js';
 
 const V1 = 'one\ntwo\nthree\n';
 const V2 = 'one\ntwo, by the guest\nthree\n';
