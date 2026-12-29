@@ -25,6 +25,7 @@ const DAEMON = `
   import { fromBase64Url } from './src/crypto.js';
   const cfg = JSON.parse(process.env.TEST_CONFIG);
   if (cfg.roomKey) cfg.roomKey = fromBase64Url(cfg.roomKey);
+  await (await import('./test-support/disk-faults.js')).install(cfg.faults);
   await runSync(cfg);
 `;
 
@@ -214,6 +215,40 @@ for (const gapMs of [0, 60, 80, 120]) {
     await ben.has('a.txt', merged);
   });
 }
+
+test('a slow disk write is not overlapped by the next one', async (t) => {
+  const { ana, ben } = await pair(t);
+  ana.write('a.txt', 'start\n');
+  await ana.start();
+  await ben.start({ faults: { slowFirstWriteOf: 'two\n', ms: 600 } });
+  await ben.has('a.txt', 'start\n');
+
+  ana.write('a.txt', 'two\n');
+  await ben.proc.says('slow write started');
+  ana.write('a.txt', 'zero\none\ntwo\n');
+  await ben.proc.says('slow write finished');
+
+  await ben.has('a.txt', 'zero\none\ntwo\n');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(ben.read('a.txt'), 'zero\none\ntwo\n');
+  assert.equal(ana.read('a.txt'), 'zero\none\ntwo\n');
+});
+
+test('a file read halfway through a save is not published', async (t) => {
+  const { ana, ben } = await pair(t);
+  ana.write('a.txt', 'one\n');
+  await ana.start();
+  await ben.start({ faults: { emptyDuringReadOf: 'zero\none\n' } });
+  await ben.has('a.txt', 'one\n');
+
+  ben.write('a.txt', 'zero\none\n');
+  await ben.proc.says('read an emptied file');
+  await ana.has('a.txt', 'zero\none\n');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(ana.read('a.txt'), 'zero\none\n');
+  const writes = ana.proc.output.split('⇩ a.txt').length - 1;
+  assert.equal(writes, 1, `ana should only ever receive the finished save:\n${ana.proc.output}`);
+});
 
 test('saving from an editor that has not reloaded keeps the other person\'s edit', async (t) => {
   const { ana, ben } = await pair(t);
