@@ -45,6 +45,8 @@ import { startAutosave } from './autosave.js';
 const LOCAL = 'local-disk';
 
 const MAX_TEXT_BYTES = 2 * 1024 * 1024; // skip anything larger; not a source file
+const DISK_WRITE_DELAY_MS = 50;
+const MAX_WRITE_DEFERRALS = 60; // about 3s, far longer than the watcher needs
 
 const execFileP = promisify(execFile);
 
@@ -176,6 +178,11 @@ export async function runSync(config) {
   // this, not the file on disk, is the base its next save should be judged
   // against.
   const preRemoteByFile = new Map();
+  // The disk content we have already dealt with: published, or written ourselves.
+  // Anything else on disk is a save the watcher has not reported yet, which must
+  // not be overwritten.
+  const seenOnDisk = new Map();
+  const deferredWrites = new Map(); // rel -> how often a write has waited for that
   const dmp = new DiffMatchPatch();
 
   // Did a remote write introduce text that this saved buffer clearly never saw?
@@ -291,7 +298,7 @@ export async function runSync(config) {
       setTimeout(() => {
         writeTimers.delete(rel);
         writeToDisk(rel).catch((err) => warn(`write ${rel}: ${err.message}`));
-      }, 50),
+      }, DISK_WRITE_DELAY_MS),
     );
   }
 
@@ -309,6 +316,25 @@ export async function runSync(config) {
     } catch {
       /* new file */
     }
+    // A save made just before this write is on disk but not yet in the CRDT (the
+    // watcher waits for files to settle). Leave it for onLocalUpsert to merge,
+    // which schedules this write again. If it is never picked up, keep a copy.
+    const unseen =
+      cur !== null &&
+      toLf(cur) !== content &&
+      seenOnDisk.has(rel) &&
+      toLf(cur) !== seenOnDisk.get(rel);
+    if (unseen) {
+      const waited = deferredWrites.get(rel) ?? 0;
+      if (waited < MAX_WRITE_DEFERRALS) {
+        deferredWrites.set(rel, waited + 1);
+        scheduleDiskWrite(rel);
+        return;
+      }
+      await backupToTrash(rel);
+      warn(`${rel}: replaced a local change that could not be merged — saved to .pf-sync-trash/`);
+    }
+    deferredWrites.delete(rel);
     // Remember what an unreloaded editor would still be holding, before we
     // replace it on disk.
     if (cur !== null) preRemoteByFile.set(rel, toLf(cur));
@@ -319,6 +345,7 @@ export async function runSync(config) {
     eolByFile.set(rel, eol);
     await fsp.mkdir(path.dirname(abs), { recursive: true });
     await fsp.writeFile(abs, fromLf(content, eol), 'utf8');
+    seenOnDisk.set(rel, content);
     baseByFile.set(rel, content);
     log(`⇩ ${rel}`);
   }
@@ -378,6 +405,7 @@ export async function runSync(config) {
     const read = await readText(abs);
     if (read === null) return;
     if (read.eol) eolByFile.set(rel, read.eol);
+    seenOnDisk.set(rel, read.text);
 
     let ytext = files.get(rel);
     if (!ytext) {
@@ -467,6 +495,8 @@ export async function runSync(config) {
         );
         await backupToTrash(rel);
         await writeToDisk(rel);
+      } else {
+        seenOnDisk.set(rel, remote);
       }
     }
 
@@ -479,6 +509,7 @@ export async function runSync(config) {
         files.set(rel, ytext);
       }, LOCAL);
       ensureObserved(rel);
+      seenOnDisk.set(rel, content);
       baseByFile.set(rel, content);
     }
 
@@ -494,8 +525,9 @@ export async function runSync(config) {
     watcher
       .on('add', (p) => onLocalUpsert(p).catch((e) => warn(e.message)))
       .on('change', (p) => onLocalUpsert(p).catch((e) => warn(e.message)))
-      .on('unlink', (p) => onLocalUnlink(p));
-    log(`watching ${config.root}`);
+      .on('unlink', (p) => onLocalUnlink(p))
+      // Only now are edits actually picked up; saying so any earlier is a lie.
+      .on('ready', () => log(`watching ${config.root}`));
   }
 
   function connectPresence(awareness) {
